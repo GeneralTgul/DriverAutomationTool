@@ -36832,7 +36832,7 @@ $Window.Add_ContentRendered({
         $connPS.Runspace = $connRunspace
         $intuneConnectivityEnvironment = Get-DATIntuneEnvironment
         [void]$connPS.AddScript({
-            param ($AuthorityHost, $GraphResource, $AllowedOEMs, $IncludeIntune)
+            param ($AuthorityHost, $GraphResource, $AllowedOEMs, $IncludeIntune, $IncludeCve)
             [System.Net.ServicePointManager]::SecurityProtocol =
                 [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
 
@@ -36850,6 +36850,8 @@ $Window.Add_ContentRendered({
                 @{ URL = 'https://global-download.acer.com';   Description = 'Acer driver and BIOS catalog'; OEM = 'Acer' }
                 @{ URL = $AuthorityHost;                       Description = 'Microsoft Entra ID (Intune authentication)'; OEM = $null; Intune = $true }
                 @{ URL = $GraphResource;                       Description = 'Microsoft Graph API (Intune management)'; OEM = $null; Intune = $true }
+                @{ URL = 'https://www.cisa.gov';               Description = 'CISA Known Exploited Vulnerabilities (CVE check)'; OEM = $null; Cve = $true }
+                @{ URL = 'https://services.nvd.nist.gov';      Description = 'NIST National Vulnerability Database (CVE check)'; OEM = $null; Cve = $true }
             )
 
             # Skip catalog hosts for manufacturers the user has switched off, so a disabled vendor
@@ -36861,6 +36863,10 @@ $Window.Add_ContentRendered({
             # Entra ID and Graph are only needed when the platform is Intune
             if (-not $IncludeIntune) {
                 $endpoints = @($endpoints | Where-Object { -not $_.Intune })
+            }
+            # CISA and NVD only when the CVE check is on
+            if (-not $IncludeCve) {
+                $endpoints = @($endpoints | Where-Object { -not $_.Cve })
             }
             $ConnState.Total = $endpoints.Count
 
@@ -36945,6 +36951,9 @@ $Window.Add_ContentRendered({
         # checkboxes, which the background runspace cannot touch.
         [void]$connPS.AddArgument(@(Get-DATAllowedOEMs))
         [void]$connPS.AddArgument([bool]($null -ne $cmb_Platform.SelectedItem -and [string]$cmb_Platform.SelectedItem.Content -eq 'Intune'))
+        $connCveOn = $false
+        try { $connCveOn = [bool](Get-DATSecuritySettings).CveCheckEnabled } catch { $connCveOn = $false }
+        [void]$connPS.AddArgument($connCveOn)
         $connAsync = $connPS.BeginInvoke()
 
         # DispatcherFrame keeps the UI pumping; the timer ends the frame when the probe finishes.
@@ -36983,6 +36992,16 @@ $Window.Add_ContentRendered({
         $connPS.Dispose()
         $connRunspace.Dispose()
         $connectivityResults = @($connState.Results)
+
+        # Remember which hosts did not answer, for this DAT process: the CVE check skips a feed
+        # whose host is marked (Test-DATHostMarkedUnreachable) instead of waiting for it to time
+        # out during every build. A host that answered is cleared.
+        foreach ($connResult in $connectivityResults) {
+            try {
+                $connHost = ([uri]$connResult.URL).Host.ToLowerInvariant()
+                [System.AppDomain]::CurrentDomain.SetData("DAT.UnreachableHost|$connHost", $(if ($connResult.Reachable) { $null } else { $true }))
+            } catch { }
+        }
 
         # Close the progress overlay
         $connDlg.Close()
