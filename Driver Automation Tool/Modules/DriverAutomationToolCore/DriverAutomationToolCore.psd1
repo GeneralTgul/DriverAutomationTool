@@ -104,6 +104,7 @@
         'Copy-DATDriverFolder',
         'Get-DATTransferProgress',
         'Get-DATDriveSpace',
+        'Get-DATTempCleanupMode',
         'Get-DATLowDiskSpace',
         'Set-DATBuildToastOptions',
         'Get-DATProgressToastIconPath',
