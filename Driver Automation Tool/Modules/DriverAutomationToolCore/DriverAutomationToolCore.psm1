@@ -15023,7 +15023,8 @@ function Invoke-DATDellLatestDriverPackage {
                 }
             }
             'WIM Package Only' {
-                $wimFinalPath = Join-Path $PackageDestination "$OEMPath\$ModelPath\$WindowsVersion $WindowsBuild\DriverPackage.wim"
+                # Dell packages are stored without the Windows build in the folder name (see $osPkgLabel in Start-DATModelProcessing)
+                $wimFinalPath = Join-Path $PackageDestination "$OEMPath\$ModelPath\$WindowsVersion\DriverPackage.wim"
                 if (-not (Test-Path -LiteralPath $wimFinalPath)) { $packageStillExists = $false; $missingReason = 'the WIM package is missing' }
             }
             'Download Only' {
@@ -30746,7 +30747,9 @@ function Test-DATLatestPackagePresent {
             # Filesystem-safe folder segments (issue #956) -- see ConvertTo-DATSafePathSegment.
             $safeOEM = ConvertTo-DATSafePathSegment -Segment "$OEM"
             $safeModel = ConvertTo-DATSafePathSegment -Segment "$Model"
-            $wim = Join-Path $PackageDestination "$safeOEM\$safeModel\$WindowsVersion $WindowsBuild\DriverPackage.wim"
+            # Dell packages are stored without the Windows build in the folder name (see $osPkgLabel in Start-DATModelProcessing)
+            $osPkgLabel = if ($OEM -eq 'Dell') { $WindowsVersion } else { "$WindowsVersion $WindowsBuild" }
+            $wim = Join-Path $PackageDestination "$safeOEM\$safeModel\$osPkgLabel\DriverPackage.wim"
             return (Test-Path -LiteralPath $wim)
         }
         'Download Only' {
