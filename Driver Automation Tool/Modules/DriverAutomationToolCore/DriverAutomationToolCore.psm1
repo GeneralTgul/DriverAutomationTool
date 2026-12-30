@@ -13849,6 +13849,592 @@ function Invoke-DATConcurrentDriverDownload {
     return $present.ToArray()
 }
 
+function Test-DATSharedDriverCacheEnabled {
+    <#
+    .SYNOPSIS
+        Returns $true when the shared driver cache is switched on. Off by default: reads the
+        'SharedDriverCache' registry value (DWord 1 = on) next to the other settings.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param()
+    $on = $false
+    try {
+        $v = (Get-ItemProperty -Path $global:RegPath -Name 'SharedDriverCache' -ErrorAction SilentlyContinue).SharedDriverCache
+        if ($null -ne $v -and "$v" -eq '1') { $on = $true }
+    } catch { }
+    return $on
+}
+
+function Get-DATSharedDriverCacheRoot {
+    <#
+    .SYNOPSIS
+        Returns the folder of the shared driver cache: DriverCache next to the temp folder.
+    .DESCRIPTION
+        Next to the temp folder, not inside it, so "Clean temporary storage on exit" never removes
+        the cache, and on the same volume, so a model's download folder can hard-link to it. A temp
+        folder that is the root of a drive has no parent: the cache is then DriverCache in the data
+        directory. The 'SharedDriverCachePath' registry value, when set, is used as it is.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [AllowEmptyString()][string]$TempDirectory = $global:TempDirectory
+    )
+    try {
+        $custom = (Get-ItemProperty -Path $global:RegPath -Name 'SharedDriverCachePath' -ErrorAction SilentlyContinue).SharedDriverCachePath
+        if (-not [string]::IsNullOrWhiteSpace("$custom")) { return "$custom" }
+    } catch { }
+    $parent = $null
+    if (-not [string]::IsNullOrWhiteSpace($TempDirectory)) {
+        try { $parent = Split-Path -Path $TempDirectory.TrimEnd('\', '/') -Parent } catch { $parent = $null }
+    }
+    if ([string]::IsNullOrEmpty($parent)) {
+        $parent = $global:DataDirectory
+        if ([string]::IsNullOrEmpty($parent)) { $parent = Get-DATDefaultDataDirectory }
+    }
+    return (Join-Path -Path $parent -ChildPath 'DriverCache')
+}
+
+function Get-DATSharedDriverCacheKey {
+    <#
+    .SYNOPSIS
+        Returns the key a downloaded driver file is stored under in the shared driver cache, from
+        the OEM's own identifier: the Dell release ID, the HP SoftPaq number (sp12345), the Lenovo
+        package ID with its version. Returns $null when there is nothing to build a key from.
+    .DESCRIPTION
+        Dell falls back to the file name of the catalog path, which is unique per release. The key
+        is a folder name, so anything but letters, digits, dot, dash and underscore becomes an
+        underscore.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][string]$OEM,
+        [AllowEmptyString()][string]$Identifier,
+        [AllowEmptyString()][string]$Version,
+        [AllowEmptyString()][string]$FileName
+    )
+    $id = "$Identifier".Trim()
+    $key = $null
+    switch ($OEM) {
+        'HP' {
+            $number = $id -replace '(?i)^sp', ''
+            if ($number -match '^\d{4,8}$') { $key = "sp$number" }
+        }
+        'Lenovo' {
+            if ($id) { $key = if ("$Version".Trim()) { "${id}_$("$Version".Trim())" } else { $id } }
+        }
+        default {
+            $key = if ($id) { $id } else { [System.IO.Path]::GetFileNameWithoutExtension("$FileName".Trim()) }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($key)) { return $null }
+    $key = ($key -replace '[^A-Za-z0-9._-]', '_').Trim('.', '_')
+    if ([string]::IsNullOrEmpty($key)) { return $null }
+    return $key
+}
+
+function Get-DATSharedDriverCachePath {
+    <#
+    .SYNOPSIS
+        Returns where a file is stored in the shared driver cache: <root>\<OEM>\<key>\<file name>.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$OEM,
+        [Parameter(Mandatory)][string]$Key,
+        [Parameter(Mandatory)][string]$FileName
+    )
+    return (Join-Path -Path (Join-Path -Path (Join-Path -Path $Root -ChildPath $OEM) -ChildPath $Key) -ChildPath $FileName)
+}
+
+function Test-DATSharedDriverCacheFile {
+    <#
+    .SYNOPSIS
+        Returns $true when a file in the shared driver cache is intact.
+    .DESCRIPTION
+        Compared with the catalog hash when the caller has one (Dell MD5/SHA, Lenovo SHA256).
+        Without one (HP SoftPaqs), or when that algorithm cannot be computed (MD5 on a FIPS host),
+        with the SHA256 recorded beside the file when it was stored. A missing or empty file, or
+        one with neither hash to compare with, is not intact.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][string]$Path,
+        [AllowEmptyString()][string]$Hash,
+        [AllowEmptyString()][string]$HashAlgorithm
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    if ((Get-Item -LiteralPath $Path -Force).Length -le 0) { return $false }
+    if ($Hash -and $HashAlgorithm) {
+        $actual = Get-DATVerificationHash -FilePath $Path -Algorithm $HashAlgorithm
+        if ($actual) { return ($actual -ieq $Hash) }
+    }
+    $recorded = $null
+    try { $recorded = "$((Get-Content -LiteralPath "$Path.cacheinfo.json" -Raw -ErrorAction Stop | ConvertFrom-Json).sha256)" } catch { $recorded = $null }
+    if ([string]::IsNullOrEmpty($recorded)) { return $false }
+    $actual = Get-DATVerificationHash -FilePath $Path -Algorithm SHA256
+    return ([bool]$actual -and ($actual -ieq $recorded))
+}
+
+function Lock-DATSharedDriverCacheEntry {
+    <#
+    .SYNOPSIS
+        Takes the lock of one entry (key folder) of the shared driver cache, so two builds running
+        at the same time never check, store or remove the same file at once. Returns the lock, for
+        Unlock-DATSharedDriverCacheEntry, or $null when it is still held after the timeout.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$Directory,
+        [int]$TimeoutSeconds = 300
+    )
+    $lockPath = Join-Path -Path $Directory -ChildPath '.lock'
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ($true) {
+        try {
+            if (-not (Test-Path -LiteralPath $Directory)) { New-Item -Path $Directory -ItemType Directory -Force | Out-Null }
+            return [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        } catch {
+            if ((Get-Date) -ge $deadline) { return $null }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+
+function Unlock-DATSharedDriverCacheEntry {
+    <#
+    .SYNOPSIS
+        Releases a lock taken with Lock-DATSharedDriverCacheEntry.
+    #>
+    [CmdletBinding()]
+    param ($Lock)
+    if ($null -ne $Lock) { try { $Lock.Dispose() } catch { } }
+}
+
+function Copy-DATSharedDriverCacheFile {
+    <#
+    .SYNOPSIS
+        Puts a file in place as a hard link to another (same volume, no extra disk), or as a copy
+        when a hard link cannot be made. Returns 'HardLink' or 'Copy'.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][string]$Destination
+    )
+    $parent = Split-Path -Path $Destination -Parent
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -Path $parent -ItemType Directory -Force | Out-Null }
+    if (Test-Path -LiteralPath $Destination) { Remove-Item -LiteralPath $Destination -Force -ErrorAction Stop }
+    try {
+        $null = New-Item -ItemType HardLink -Path $Destination -Value $SourcePath -ErrorAction Stop
+        return 'HardLink'
+    } catch {
+        Copy-Item -LiteralPath $SourcePath -Destination $Destination -Force -ErrorAction Stop
+        return 'Copy'
+    }
+}
+
+function Add-DATSharedDriverCacheFile {
+    <#
+    .SYNOPSIS
+        Stores a downloaded file in the shared driver cache. Returns $true when it is stored.
+    .DESCRIPTION
+        The file is linked (or copied) into the entry under a temporary name, checked against the
+        catalog hash when there is one, and renamed into place, so the cache never holds part of a
+        file or one that failed its check. The SHA256 is recorded beside it when there is no
+        catalog hash to check it with later. The caller holds the entry's lock.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][string]$CachePath,
+        [AllowEmptyString()][string]$Hash,
+        [AllowEmptyString()][string]$HashAlgorithm
+    )
+    $incoming = "$CachePath.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $null = Copy-DATSharedDriverCacheFile -SourcePath $SourcePath -Destination $incoming
+        if ((Get-Item -LiteralPath $incoming -Force).Length -le 0) { throw 'the file is empty' }
+        $sha256 = $null
+        $catalogChecked = $false
+        if ($Hash -and $HashAlgorithm) {
+            $actual = Get-DATVerificationHash -FilePath $incoming -Algorithm $HashAlgorithm
+            if ($actual -and -not ($actual -ieq $Hash)) { throw "its $HashAlgorithm hash is $actual, the catalog says $Hash" }
+            $catalogChecked = [bool]$actual
+        }
+        if (-not $catalogChecked) {
+            $sha256 = Get-DATVerificationHash -FilePath $incoming -Algorithm SHA256
+            if (-not $sha256) { throw 'its SHA256 hash could not be computed' }
+        }
+        $info = [ordered]@{ fileName = (Split-Path -Path $CachePath -Leaf); length = (Get-Item -LiteralPath $incoming -Force).Length
+            hash = "$Hash"; hashAlgorithm = "$HashAlgorithm"; sha256 = "$sha256"; stored = (Get-Date -Format 'o') }
+        Set-Content -LiteralPath "$CachePath.cacheinfo.json" -Value ($info | ConvertTo-Json) -Encoding UTF8 -Force
+        if (Test-Path -LiteralPath $CachePath) { Remove-Item -LiteralPath $CachePath -Force -ErrorAction Stop }
+        [System.IO.File]::Move($incoming, $CachePath)
+        return $true
+    } catch {
+        Remove-Item -LiteralPath $incoming -Force -ErrorAction SilentlyContinue
+        Write-DATLogEntry -Value "[Cache] $(Split-Path -Path $CachePath -Leaf) was not stored in the shared driver cache: $($_.Exception.Message)" -Severity 2
+        return $false
+    }
+}
+
+function Get-DATSharedDriverCacheReferencePath {
+    <#
+    .SYNOPSIS
+        Returns the file that holds one model's list of files in the shared driver cache:
+        <root>\<OEM>\_References\<hash of the model key>.json.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$OEM,
+        [Parameter(Mandatory)][string]$ModelKey
+    )
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $bytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($ModelKey.ToLowerInvariant())) } finally { $sha.Dispose() }
+    $name = (-join ($bytes | ForEach-Object { $_.ToString('x2') })).Substring(0, 32)
+    return (Join-Path -Path (Join-Path -Path (Join-Path -Path $Root -ChildPath $OEM) -ChildPath '_References') -ChildPath "$name.json")
+}
+
+function Set-DATSharedDriverCacheReference {
+    <#
+    .SYNOPSIS
+        Saves the list of cache files (<key>/<file name>) a model's latest build uses, replacing the
+        model's previous list. A file no model lists is removed by Remove-DATSharedDriverCacheUnused.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$OEM,
+        [Parameter(Mandatory)][string]$ModelKey,
+        [AllowEmptyCollection()][string[]]$Entries = @()
+    )
+    $path = Get-DATSharedDriverCacheReferencePath -Root $Root -OEM $OEM -ModelKey $ModelKey
+    $dir = Split-Path -Path $path -Parent
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -Path $dir -ItemType Directory -Force | Out-Null }
+    $content = [ordered]@{ model = $ModelKey; updated = (Get-Date -Format 'o'); files = @($Entries | Sort-Object -Unique) }
+    $incoming = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+    Set-Content -LiteralPath $incoming -Value ($content | ConvertTo-Json -Depth 4) -Encoding UTF8 -Force
+    # Replaced in one step, so another build reading the lists never finds this one missing or half written
+    try {
+        if (Test-Path -LiteralPath $path) { [System.IO.File]::Replace($incoming, $path, $null) } else { [System.IO.File]::Move($incoming, $path) }
+    } catch {
+        Move-Item -LiteralPath $incoming -Destination $path -Force
+    }
+}
+
+function Get-DATSharedDriverCacheReference {
+    <#
+    .SYNOPSIS
+        Returns every cache file (<key>/<file name>) that some model's latest list uses, for one OEM.
+    .DESCRIPTION
+        Returns an object with Readable and Entries. Readable is $false when a model's list could
+        not be read: nothing is then known to be unused, and the caller removes nothing.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$OEM
+    )
+    $dir = Join-Path -Path (Join-Path -Path $Root -ChildPath $OEM) -ChildPath '_References'
+    $entries = [System.Collections.Generic.List[string]]::new()
+    $readable = $true
+    foreach ($file in @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        # Another build may be saving its list right now: try again before giving up
+        $list = $null
+        for ($attempt = 0; $attempt -lt 5 -and $null -eq $list; $attempt++) {
+            if ($attempt -gt 0) { Start-Sleep -Milliseconds 200 }
+            try { $list = Get-Content -LiteralPath $file.FullName -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $list = $null }
+        }
+        if ($null -eq $list) { $readable = $false; continue }
+        foreach ($entry in @($list.files)) { if ($entry) { $entries.Add("$entry") } }
+    }
+    return [pscustomobject]@{ Readable = $readable; Entries = $entries.ToArray() }
+}
+
+function Get-DATSharedDriverCacheEntry {
+    <#
+    .SYNOPSIS
+        Returns the files in the shared driver cache for one OEM, each as <key>/<file name>.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param (
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$OEM
+    )
+    $found = [System.Collections.Generic.List[string]]::new()
+    foreach ($keyDir in @(Get-ChildItem -LiteralPath (Join-Path -Path $Root -ChildPath $OEM) -Directory -ErrorAction SilentlyContinue)) {
+        if ($keyDir.Name -eq '_References') { continue }
+        foreach ($file in @(Get-ChildItem -LiteralPath $keyDir.FullName -File -Force -ErrorAction SilentlyContinue)) {
+            if ($file.Name -eq '.lock' -or $file.Name -like '*.cacheinfo.json' -or $file.Name -like '*.tmp') { continue }
+            $found.Add("$($keyDir.Name)/$($file.Name)")
+        }
+    }
+    return $found.ToArray()
+}
+
+function Get-DATSharedDriverCacheUnused {
+    <#
+    .SYNOPSIS
+        Returns the cache files (<key>/<file name>) that no model's list uses.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param (
+        [AllowEmptyCollection()][string[]]$Entries = @(),
+        [AllowEmptyCollection()][string[]]$Referenced = @()
+    )
+    $used = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in @($Referenced)) { if ($entry) { [void]$used.Add($entry) } }
+    return @($Entries | Where-Object { $_ -and -not $used.Contains($_) })
+}
+
+function Remove-DATSharedDriverCacheUnused {
+    <#
+    .SYNOPSIS
+        Removes the files in the shared driver cache that no model's latest list uses, for one OEM.
+        Returns what was removed, each as <key>/<file name>.
+    .DESCRIPTION
+        An entry another build holds the lock of is left for the next run, and so is everything
+        when a model's list cannot be read. Temporary files left by an interrupted run are removed
+        after a day.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param (
+        [Parameter(Mandatory)][string]$Root,
+        [Parameter(Mandatory)][string]$OEM
+    )
+    $removed = [System.Collections.Generic.List[string]]::new()
+    $references = Get-DATSharedDriverCacheReference -Root $Root -OEM $OEM
+    if (-not $references.Readable) {
+        Write-DATLogEntry -Value "[$OEM] Shared driver cache: a model's list of files could not be read -- nothing is removed from the cache this run" -Severity 2
+        return $removed.ToArray()
+    }
+    $oemDir = Join-Path -Path $Root -ChildPath $OEM
+    foreach ($entry in @(Get-DATSharedDriverCacheUnused -Entries @(Get-DATSharedDriverCacheEntry -Root $Root -OEM $OEM) -Referenced @($references.Entries))) {
+        $key, $fileName = $entry -split '/', 2
+        $keyDir = Join-Path -Path $oemDir -ChildPath $key
+        $lock = Lock-DATSharedDriverCacheEntry -Directory $keyDir -TimeoutSeconds 0
+        if ($null -eq $lock) { continue }
+        try {
+            $file = Join-Path -Path $keyDir -ChildPath $fileName
+            # Gone already: another build's cleanup removed it while this one waited
+            if (-not (Test-Path -LiteralPath $file)) { continue }
+            Remove-Item -LiteralPath $file -Force -ErrorAction Stop
+            Remove-Item -LiteralPath "$file.cacheinfo.json" -Force -ErrorAction SilentlyContinue
+            $removed.Add($entry)
+        } catch {
+            Write-DATLogEntry -Value "[$OEM] Shared driver cache: $entry could not be removed: $($_.Exception.Message)" -Severity 2
+        } finally {
+            Unlock-DATSharedDriverCacheEntry -Lock $lock
+        }
+    }
+    foreach ($keyDir in @(Get-ChildItem -LiteralPath $oemDir -Directory -ErrorAction SilentlyContinue)) {
+        if ($keyDir.Name -eq '_References') { continue }
+        # A folder another build removes or fills at the same moment is left for the next run
+        try {
+            Get-ChildItem -LiteralPath $keyDir.FullName -Filter '*.tmp' -File -Force -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-1) } | Remove-Item -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $keyDir.FullName)) { continue }
+            $left = @(Get-ChildItem -LiteralPath $keyDir.FullName -Force -ErrorAction Stop | Where-Object { $_.Name -ne '.lock' })
+            if ($left.Count -eq 0) { Remove-Item -LiteralPath $keyDir.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+        } catch { }
+    }
+    if ($removed.Count -gt 0) {
+        Write-DATLogEntry -Value "[$OEM] Shared driver cache: removed $($removed.Count) file(s) no model uses any more ($($removed -join ', '))" -Severity 1
+    }
+    return $removed.ToArray()
+}
+
+function Restore-DATSharedDriverCacheFile {
+    <#
+    .SYNOPSIS
+        Puts the files the shared driver cache already holds into a model's download folder, as
+        hard links or copies, and saves the model's list of cache files. Returns the file names
+        that were put in place; the caller downloads the rest.
+    .DESCRIPTION
+        Each cached file is checked first (Test-DATSharedDriverCacheFile). One that fails is
+        removed from the cache and left to be downloaded again.
+    .PARAMETER Items
+        Objects each exposing .FileName and .CacheKey (Get-DATSharedDriverCacheKey), and .Hash with
+        .HashAlgorithm where the catalog gives a hash. An item without a key is never cached.
+    .PARAMETER ModelKey
+        Identifies the model's list of cache files: the key of its Latest Drivers manifest entry.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items,
+        [Parameter(Mandatory)][string]$DestinationDirectory,
+        [Parameter(Mandatory)][string]$OEM,
+        [Parameter(Mandatory)][string]$ModelKey,
+        [AllowEmptyString()][string]$TempDirectory = $global:TempDirectory
+    )
+    $restored = [System.Collections.Generic.List[string]]::new()
+    $root = Get-DATSharedDriverCacheRoot -TempDirectory $TempDirectory
+    $cacheable = @($Items | Where-Object { $_ -and $_.FileName -and $_.CacheKey })
+    try {
+        Set-DATSharedDriverCacheReference -Root $root -OEM $OEM -ModelKey $ModelKey -Entries @($cacheable | ForEach-Object { "$($_.CacheKey)/$($_.FileName)" })
+    } catch {
+        Write-DATLogEntry -Value "[$OEM] Shared driver cache: the model's list of files could not be saved in $root ($($_.Exception.Message)) -- the cache is not used for this model" -Severity 2
+        return $restored.ToArray()
+    }
+    foreach ($it in $cacheable) {
+        $cachePath = Get-DATSharedDriverCachePath -Root $root -OEM $OEM -Key "$($it.CacheKey)" -FileName "$($it.FileName)"
+        if (-not (Test-Path -LiteralPath $cachePath)) { continue }
+        $lock = Lock-DATSharedDriverCacheEntry -Directory (Split-Path -Path $cachePath -Parent)
+        if ($null -eq $lock) {
+            Write-DATLogEntry -Value "[$OEM] Shared driver cache: $($it.FileName) is in use by another build -- downloading it instead" -Severity 2
+            continue
+        }
+        try {
+            if (Test-DATSharedDriverCacheFile -Path $cachePath -Hash "$($it.Hash)" -HashAlgorithm "$($it.HashAlgorithm)") {
+                $how = Copy-DATSharedDriverCacheFile -SourcePath $cachePath -Destination (Join-Path -Path $DestinationDirectory -ChildPath $it.FileName)
+                $restored.Add([string]$it.FileName)
+                Write-DATLogEntry -Value "[$OEM] Shared driver cache: $($it.FileName) taken from the cache ($(if ($how -eq 'HardLink') { 'hard link' } else { 'copy' })) -- not downloaded" -Severity 1
+            } elseif (Test-Path -LiteralPath $cachePath) {
+                Remove-Item -LiteralPath $cachePath -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath "$cachePath.cacheinfo.json" -Force -ErrorAction SilentlyContinue
+                Write-DATLogEntry -Value "[$OEM] Shared driver cache: $($it.FileName) failed its integrity check and was removed from the cache -- downloading it again" -Severity 2
+            }
+        } catch {
+            Write-DATLogEntry -Value "[$OEM] Shared driver cache: $($it.FileName) could not be taken from the cache ($($_.Exception.Message)) -- downloading it instead" -Severity 2
+        } finally {
+            Unlock-DATSharedDriverCacheEntry -Lock $lock
+        }
+    }
+    return $restored.ToArray()
+}
+
+function Save-DATSharedDriverCacheFile {
+    <#
+    .SYNOPSIS
+        Stores a model's downloaded files in the shared driver cache, for the next model that uses
+        them, then removes the cache files no model uses any more. Returns the file names stored.
+    .DESCRIPTION
+        Called once the downloads have passed the build's own checks (hash, signature, Defender),
+        so only files a build went on to use are stored. A file the cache already holds is left
+        alone. Items are those given to Restore-DATSharedDriverCacheFile.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items,
+        [Parameter(Mandatory)][string]$SourceDirectory,
+        [Parameter(Mandatory)][string]$OEM,
+        [AllowEmptyString()][string]$TempDirectory = $global:TempDirectory
+    )
+    $saved = [System.Collections.Generic.List[string]]::new()
+    $root = Get-DATSharedDriverCacheRoot -TempDirectory $TempDirectory
+    foreach ($it in @($Items | Where-Object { $_ -and $_.FileName -and $_.CacheKey })) {
+        $source = Join-Path -Path $SourceDirectory -ChildPath $it.FileName
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { continue }
+        $cachePath = Get-DATSharedDriverCachePath -Root $root -OEM $OEM -Key "$($it.CacheKey)" -FileName "$($it.FileName)"
+        if (Test-Path -LiteralPath $cachePath) { continue }
+        $lock = Lock-DATSharedDriverCacheEntry -Directory (Split-Path -Path $cachePath -Parent)
+        if ($null -eq $lock) { continue }
+        try {
+            if (Test-Path -LiteralPath $cachePath) { continue }
+            if (Add-DATSharedDriverCacheFile -SourcePath $source -CachePath $cachePath -Hash "$($it.Hash)" -HashAlgorithm "$($it.HashAlgorithm)") {
+                $saved.Add([string]$it.FileName)
+            }
+        } finally {
+            Unlock-DATSharedDriverCacheEntry -Lock $lock
+        }
+    }
+    if ($saved.Count -gt 0) {
+        Write-DATLogEntry -Value "[$OEM] Shared driver cache: stored $($saved.Count) downloaded file(s) in $root" -Severity 1
+    }
+    try { $null = Remove-DATSharedDriverCacheUnused -Root $root -OEM $OEM } catch {
+        Write-DATLogEntry -Value "[$OEM] Shared driver cache: unused files could not be removed: $($_.Exception.Message)" -Severity 2
+    }
+    return $saved.ToArray()
+}
+
+function Remove-DATSharedDriverCacheFile {
+    <#
+    .SYNOPSIS
+        Removes files from the shared driver cache that a build refused to use (a SoftPaq that is
+        not signed by HP), so the next build downloads them again instead of taking them from the
+        cache. Items are those given to Restore-DATSharedDriverCacheFile.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items,
+        [Parameter(Mandatory)][string]$OEM,
+        [AllowEmptyString()][string]$TempDirectory = $global:TempDirectory
+    )
+    $root = Get-DATSharedDriverCacheRoot -TempDirectory $TempDirectory
+    foreach ($it in @($Items | Where-Object { $_ -and $_.FileName -and $_.CacheKey })) {
+        $cachePath = Get-DATSharedDriverCachePath -Root $root -OEM $OEM -Key "$($it.CacheKey)" -FileName "$($it.FileName)"
+        if (-not (Test-Path -LiteralPath $cachePath)) { continue }
+        $lock = Lock-DATSharedDriverCacheEntry -Directory (Split-Path -Path $cachePath -Parent)
+        try {
+            Remove-Item -LiteralPath $cachePath -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath "$cachePath.cacheinfo.json" -Force -ErrorAction SilentlyContinue
+            Write-DATLogEntry -Value "[$OEM] Shared driver cache: $($it.FileName) removed from the cache" -Severity 2
+        } finally {
+            Unlock-DATSharedDriverCacheEntry -Lock $lock
+        }
+    }
+}
+
+function Invoke-DATSharedDriverCacheDownload {
+    <#
+    .SYNOPSIS
+        Invoke-DATConcurrentDriverDownload with the shared driver cache in front of it: the files
+        the cache already holds are linked into the model's download folder, and only the rest are
+        downloaded. Returns the file names that are in the folder, as the downloader does.
+    .DESCRIPTION
+        Used by the Dell and Lenovo "Latest Drivers" builds when the shared driver cache is on.
+        The downloaded files are stored in the cache by Save-DATSharedDriverCacheFile, which the
+        build calls once they have passed its checks. -OnDownloaded also runs for each file taken
+        from the cache. Items are the downloader's, with .CacheKey, .Hash and .HashAlgorithm added
+        (see Restore-DATSharedDriverCacheFile).
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items,
+        [Parameter(Mandatory)][string]$DestinationDirectory,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$OEM,
+        [AllowEmptyString()][string]$Model = '',
+        [Parameter(Mandatory)][string]$ModelKey,
+        [AllowEmptyString()][string]$TempDirectory = $global:TempDirectory,
+        [int]$MaxConcurrency = 1,
+        [scriptblock]$OnDownloaded,
+        [object]$OnDownloadedState
+    )
+    if (-not (Test-Path -LiteralPath $DestinationDirectory)) {
+        New-Item -Path $DestinationDirectory -ItemType Directory -Force | Out-Null
+    }
+    $list = @($Items | Where-Object { $_ -and $_.Url -and $_.FileName })
+    $restored = @(Restore-DATSharedDriverCacheFile -Items $list -DestinationDirectory $DestinationDirectory -OEM $OEM -ModelKey $ModelKey -TempDirectory $TempDirectory)
+    $missing = @($list | Where-Object { $restored -notcontains $_.FileName })
+    Write-DATLogEntry -Value "[$OEM] Shared driver cache: $($restored.Count) of $($list.Count) driver file(s) taken from the cache, $($missing.Count) to download" -Severity 1
+    if ($OnDownloaded) {
+        foreach ($it in @($list | Where-Object { $restored -contains $_.FileName })) { $null = & $OnDownloaded $it $OnDownloadedState }
+    }
+    $downloaded = @()
+    if ($missing.Count -gt 0) {
+        $downloaded = @(Invoke-DATConcurrentDriverDownload -Items $missing -DestinationDirectory $DestinationDirectory `
+            -OEM $OEM -Model $Model -MaxConcurrency $MaxConcurrency `
+            -OnDownloaded $OnDownloaded -OnDownloadedState $OnDownloadedState)
+    }
+    return @($restored) + @($downloaded)
+}
+
 function Get-DcuNameSignature {
     <#
     .SYNOPSIS
@@ -15108,9 +15694,22 @@ function Invoke-DATDellLatestDriverPackage {
             Invoke-DATDellLatestComponent -dup $landedDup @componentArgs
         }
     }
+    # Shared driver cache (off by default): a DUP another model already downloaded is linked into
+    # $dupDir instead of being downloaded again. $dellCacheItems stays $null when it is off.
+    $dellCacheItems = $null
+    if (Test-DATSharedDriverCacheEnabled) {
+        $dellCacheItems = @($selected | ForEach-Object { [pscustomobject]@{ Url = "$DellBaseURL/$($_.Path.TrimStart('/'))"; FileName = $_.FileName; Name = $_.Name
+            CacheKey = (Get-DATSharedDriverCacheKey -OEM 'Dell' -Identifier "$($_.Identifier)" -FileName "$($_.FileName)"); Hash = $_.Hash; HashAlgorithm = $_.HashAlgorithm } })
+    }
+    if ($dellCacheItems) {
+        $downloadedFileNames = Invoke-DATSharedDriverCacheDownload -Items $dellCacheItems -DestinationDirectory $dupDir `
+            -OEM 'Dell' -Model $Model -ModelKey $manifestKey -TempDirectory $TempDirectory -MaxConcurrency (Get-DATLatestDriverConcurrency) `
+            -OnDownloaded $dellOnDownloaded -OnDownloadedState $dellEarly
+    } else {
     $downloadedFileNames = Invoke-DATConcurrentDriverDownload -Items $dellDownloadItems -DestinationDirectory $dupDir `
         -OEM 'Dell' -Model $Model -MaxConcurrency (Get-DATLatestDriverConcurrency) `
         -OnDownloaded $dellOnDownloaded -OnDownloadedState $dellEarly
+    }
 
     # Every DUP is run to extract itself, so all of them are scanned with Defender before the first
     # runs. A threat deletes them and the staging folder, and stops this model.
@@ -15135,6 +15734,8 @@ function Invoke-DATDellLatestDriverPackage {
 
         Invoke-DATDellLatestComponent -dup $dup @dellComponentArgs
     }
+    # The DUPs that passed the checks above go into the shared driver cache, for the next model
+    if ($dellCacheItems -and -not $global:DATDriverPackExplorerRun) { $null = Save-DATSharedDriverCacheFile -Items $dellCacheItems -SourceDirectory $dupDir -OEM 'Dell' -TempDirectory $TempDirectory }
 
     $stagedFiles = @(Get-ChildItem -Path $stagingDir -Recurse -File -ErrorAction SilentlyContinue).Count
     Write-DATLogEntry -Value "[Dell] Extraction complete: $stagedFiles driver files staged from $($dellComponents.Count) of $total component(s)" -Severity 1
@@ -15588,9 +16189,22 @@ function Invoke-DATLenovoLatestDriverPackage {
             Invoke-DATLenovoLatestComponent -pkg $landedPkg @componentArgs
         }
     }
+    # Shared driver cache (off by default): a package another model already downloaded is linked
+    # into $pkgDlDir instead of being downloaded again. $lnvCacheItems stays $null when it is off.
+    $lnvCacheItems = $null
+    if (Test-DATSharedDriverCacheEnabled) {
+        $lnvCacheItems = @($selected | ForEach-Object { [pscustomobject]@{ Url = $_.DownloadUrl; FileName = $_.FileName; Name = $_.Title
+            CacheKey = (Get-DATSharedDriverCacheKey -OEM 'Lenovo' -Identifier "$($_.Id)" -Version "$($_.Version)" -FileName "$($_.FileName)"); Hash = $_.Hash; HashAlgorithm = $(if ($_.Hash) { 'SHA256' } else { $null }) } })
+    }
+    if ($lnvCacheItems) {
+        $downloadedFileNames = Invoke-DATSharedDriverCacheDownload -Items $lnvCacheItems -DestinationDirectory $pkgDlDir `
+            -OEM 'Lenovo' -Model $Model -ModelKey $manifestKey -TempDirectory $TempDirectory -MaxConcurrency (Get-DATLatestDriverConcurrency) `
+            -OnDownloaded $lnvOnDownloaded -OnDownloadedState $lnvEarly
+    } else {
     $downloadedFileNames = Invoke-DATConcurrentDriverDownload -Items $lnvDownloadItems -DestinationDirectory $pkgDlDir `
         -OEM 'Lenovo' -Model $Model -MaxConcurrency (Get-DATLatestDriverConcurrency) `
         -OnDownloaded $lnvOnDownloaded -OnDownloadedState $lnvEarly
+    }
 
     # Every package is run to extract itself, so all of them are scanned with Defender before the
     # first runs. A threat deletes them and the staging folder, and stops this model.
@@ -15615,6 +16229,8 @@ function Invoke-DATLenovoLatestDriverPackage {
 
         Invoke-DATLenovoLatestComponent -pkg $pkg @lnvComponentArgs
     }
+    # The packages that passed the checks above go into the shared driver cache, for the next model
+    if ($lnvCacheItems -and -not $global:DATDriverPackExplorerRun) { $null = Save-DATSharedDriverCacheFile -Items $lnvCacheItems -SourceDirectory $pkgDlDir -OEM 'Lenovo' -TempDirectory $TempDirectory }
 
     $stagedFiles = @(Get-ChildItem -Path $stagingDir -Recurse -File -ErrorAction SilentlyContinue).Count
     Write-DATLogEntry -Value "[Lenovo] Extraction complete: $stagedFiles driver files staged from $($lnvComponents.Count) of $total package(s)" -Severity 1
@@ -16601,6 +17217,14 @@ New-HPDriverPack -Platform "$PlatformID" -Os "$HPOS" -OSVer "$WindowsBuild" -For
 
             $DownloadStartTime = Get-Date
 
+            # Shared driver cache (off by default): a SoftPaq another model already downloaded is linked
+            # into $HPTempDirectory, where it counts as cached below. $hpCacheItems stays $null when it is off.
+            $hpCacheItems = $null
+            if (Test-DATSharedDriverCacheEnabled) {
+                $hpCacheItems = @($SoftPaqIDs | ForEach-Object { [pscustomobject]@{ FileName = "SP$_.exe"; Name = "SP$_"; CacheKey = (Get-DATSharedDriverCacheKey -OEM 'HP' -Identifier "$_") } })
+                $null = Restore-DATSharedDriverCacheFile -Items $hpCacheItems -DestinationDirectory $HPTempDirectory -OEM 'HP' -ModelKey $spManifestKey -TempDirectory $TempDirectory
+            }
+
             # Build queue of SoftPaqs to download (skip cached)
             $downloadQueue = [System.Collections.Generic.Queue[string]]::new()
             $cachedCount = 0
@@ -16797,6 +17421,7 @@ New-HPDriverPack -Platform "$PlatformID" -Os "$HPOS" -OSVer "$WindowsBuild" -For
                 }
             }
             if ($unsignedSoftPaqs.Count -gt 0) {
+                if ($hpCacheItems) { Remove-DATSharedDriverCacheFile -Items @($hpCacheItems | Where-Object { $unsignedSoftPaqs -contains $_.Name }) -OEM 'HP' -TempDirectory $TempDirectory }
                 Write-DATLogEntry -Value "[HP] Refusing to run $($unsignedSoftPaqs.Count) SoftPaq(s) not signed by HP: $($unsignedSoftPaqs -join ', '). They were deleted without being run; the next build downloads them again." -Severity 3
                 throw "HP SoftPaq signature check failed for $Model -- $($unsignedSoftPaqs -join ', ') not signed by HP"
             }
@@ -16807,6 +17432,9 @@ New-HPDriverPack -Platform "$PlatformID" -Os "$HPOS" -OSVer "$WindowsBuild" -For
                 $hpScanFiles = @($successfulIDs | ForEach-Object { Join-Path $HPTempDirectory "SP$_.exe" })
                 $null = Invoke-DATDownloadDefenderScan -Paths $hpScanFiles -OEM $OEM -Model $Model -OS "$WindowsVersion $WindowsBuild" -Kind 'Driver' -CleanupPaths @($HPStagingDir, $HPExtractDir)
             }
+
+            # The SoftPaqs that passed the checks above go into the shared driver cache, for the next model
+            if ($hpCacheItems -and -not $global:DATDriverPackExplorerRun) { $null = Save-DATSharedDriverCacheFile -Items $hpCacheItems -SourceDirectory $HPTempDirectory -OEM 'HP' -TempDirectory $TempDirectory }
 
             # ── Step 3: Extract and copy INF-targeted drivers ─────────────────────
             $abortReg = Get-ItemProperty -Path $global:RegPath -ErrorAction SilentlyContinue
