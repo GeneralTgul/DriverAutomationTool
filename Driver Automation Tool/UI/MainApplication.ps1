@@ -21018,6 +21018,52 @@ $chk_CleanTempOnExit.Add_Unchecked({
     Write-DATActivityLog "Clean temp on exit disabled" -Level Info
 })
 
+# Shared driver cache (SharedDriverCache, off by default) and after how many days without a build a
+# model's files in it are removed (SharedDriverCacheRetentionDays, 90 by default). Kept in its own
+# block, which also loads the saved values, so that it merges without touching the existing handlers.
+$chk_SharedDriverCache = $Window.FindName('chk_SharedDriverCache')
+$cmb_SharedDriverCacheRetention = $Window.FindName('cmb_SharedDriverCacheRetention')
+$grid_SharedDriverCacheRetention = $Window.FindName('grid_SharedDriverCacheRetention')
+$lbl_SharedDriverCacheRetentionHint = $Window.FindName('lbl_SharedDriverCacheRetentionHint')
+if ($null -ne $chk_SharedDriverCache -and $null -ne $cmb_SharedDriverCacheRetention) {
+    function Update-DATSharedDriverCacheState {
+        # The retention only matters while the cache is on
+        $isOn = ($chk_SharedDriverCache.IsChecked -eq $true)
+        $cmb_SharedDriverCacheRetention.IsEnabled = $isOn
+        if ($null -ne $grid_SharedDriverCacheRetention) { $grid_SharedDriverCacheRetention.Opacity = $(if ($isOn) { 1.0 } else { 0.4 }) }
+    }
+    $savedSharedCache = (Get-ItemProperty -Path $global:RegPath -Name 'SharedDriverCache' -ErrorAction SilentlyContinue).SharedDriverCache
+    $chk_SharedDriverCache.IsChecked = ("$savedSharedCache" -eq '1')
+    $savedRetention = (Get-ItemProperty -Path $global:RegPath -Name 'SharedDriverCacheRetentionDays' -ErrorAction SilentlyContinue).SharedDriverCacheRetentionDays
+    $retentionDays = 0
+    if ($null -ne $savedRetention -and [int]::TryParse("$savedRetention", [ref]$retentionDays) -and $retentionDays -ge 0) {
+        $retentionItem = @($cmb_SharedDriverCacheRetention.Items | Where-Object { [string]$_.Tag -eq "$retentionDays" })
+        if ($retentionItem.Count -gt 0) {
+            $cmb_SharedDriverCacheRetention.SelectedItem = $retentionItem[0]
+        } else {
+            # A value set in the registry that the list does not have stays as it is until another is chosen
+            $cmb_SharedDriverCacheRetention.SelectedItem = $null
+            if ($null -ne $lbl_SharedDriverCacheRetentionHint) { $lbl_SharedDriverCacheRetentionHint.Text = "Set to $retentionDays days in the registry (SharedDriverCacheRetentionDays)" }
+        }
+    }
+    $chk_SharedDriverCache.Add_Click({
+        $val = if ($chk_SharedDriverCache.IsChecked -eq $true) { 1 } else { 0 }
+        Set-DATRegistryValue -Name 'SharedDriverCache' -Value $val -Type DWord
+        Write-DATActivityLog "Shared driver cache $(if ($val -eq 1) { 'enabled' } else { 'disabled' })" -Level Info
+        Update-DATSharedDriverCacheState
+    })
+    $cmb_SharedDriverCacheRetention.Add_SelectionChanged({
+        $selected = $cmb_SharedDriverCacheRetention.SelectedItem
+        if ($selected) {
+            $val = [int]$selected.Tag
+            Set-DATRegistryValue -Name 'SharedDriverCacheRetentionDays' -Value $val -Type DWord
+            if ($null -ne $lbl_SharedDriverCacheRetentionHint) { $lbl_SharedDriverCacheRetentionHint.Text = 'Cached files of a model that has not been built for this long are removed' }
+            Write-DATActivityLog "Shared driver cache: files of a model not built for $(if ($val -eq 0) { 'any length of time are kept' } else { "$val days are removed" })" -Level Info
+        }
+    })
+    Update-DATSharedDriverCacheState
+}
+
 # Desktop shortcut location. The launcher reads DesktopShortcutCurrentUserOnly before the window
 # opens, so the shortcut moves -- and the one on the other desktop is removed -- at the next start.
 $chk_ShortcutCurrentUserOnly = $Window.FindName('chk_ShortcutCurrentUserOnly')

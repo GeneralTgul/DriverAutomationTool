@@ -13866,6 +13866,25 @@ function Test-DATSharedDriverCacheEnabled {
     return $on
 }
 
+function Get-DATSharedDriverCacheRetentionDays {
+    <#
+    .SYNOPSIS
+        Returns after how many days without a build a model's list of cache files no longer counts,
+        so the files only that model used are removed. 90 by default; 0 keeps every list for ever.
+        Reads the 'SharedDriverCacheRetentionDays' registry value (DWord).
+    #>
+    [CmdletBinding()]
+    [OutputType([int])]
+    param()
+    $days = 90
+    try {
+        $v = (Get-ItemProperty -Path $global:RegPath -Name 'SharedDriverCacheRetentionDays' -ErrorAction SilentlyContinue).SharedDriverCacheRetentionDays
+        $parsed = 0
+        if ($null -ne $v -and [int]::TryParse("$v", [ref]$parsed) -and $parsed -ge 0) { $days = $parsed }
+    } catch { }
+    return $days
+}
+
 function Get-DATSharedDriverCacheRoot {
     <#
     .SYNOPSIS
@@ -14132,21 +14151,50 @@ function Set-DATSharedDriverCacheReference {
     }
 }
 
+function Update-DATSharedDriverCacheReference {
+    <#
+    .SYNOPSIS
+        Marks a model's list of cache files as used now, when a build of the model starts. A build
+        that ends early (within the update cadence, or the driver set is unchanged) never saves the
+        list again, and would otherwise let it expire although the model is still built.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$OEM,
+        [Parameter(Mandatory)][string]$ModelKey,
+        [AllowEmptyString()][string]$TempDirectory = $global:TempDirectory
+    )
+    try {
+        $root = Get-DATSharedDriverCacheRoot -TempDirectory $TempDirectory
+        $path = Get-DATSharedDriverCacheReferencePath -Root $root -OEM $OEM -ModelKey $ModelKey
+        if (-not (Test-Path -LiteralPath $path)) { return }
+        $list = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json
+        Set-DATSharedDriverCacheReference -Root $root -OEM $OEM -ModelKey $ModelKey -Entries @($list.files | Where-Object { $_ } | ForEach-Object { "$_" })
+    } catch {
+        Write-DATLogEntry -Value "[$OEM] Shared driver cache: the model's list of files could not be marked as used: $($_.Exception.Message)" -Severity 2
+    }
+}
+
 function Get-DATSharedDriverCacheReference {
     <#
     .SYNOPSIS
         Returns every cache file (<key>/<file name>) that some model's latest list uses, for one OEM.
     .DESCRIPTION
-        Returns an object with Readable and Entries. Readable is $false when a model's list could
-        not be read: nothing is then known to be unused, and the caller removes nothing.
+        Returns an object with Readable, Entries and Expired. Readable is $false when a model's
+        list could not be read: nothing is then known to be unused, and the caller removes nothing.
+        With -RetentionDays above 0, the list of a model that has not been built for that many days
+        does not count: its files are not in Entries, and the list is in Expired (Path, Model, Days).
+        A list without a readable date counts.
     #>
     [CmdletBinding()]
     param (
         [Parameter(Mandatory)][string]$Root,
-        [Parameter(Mandatory)][string]$OEM
+        [Parameter(Mandatory)][string]$OEM,
+        [int]$RetentionDays = 0
     )
     $dir = Join-Path -Path (Join-Path -Path $Root -ChildPath $OEM) -ChildPath '_References'
     $entries = [System.Collections.Generic.List[string]]::new()
+    $expired = [System.Collections.Generic.List[object]]::new()
     $readable = $true
     foreach ($file in @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
         # Another build may be saving its list right now: try again before giving up
@@ -14156,9 +14204,24 @@ function Get-DATSharedDriverCacheReference {
             try { $list = Get-Content -LiteralPath $file.FullName -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $list = $null }
         }
         if ($null -eq $list) { $readable = $false; continue }
+        if ($RetentionDays -gt 0) {
+            # ConvertFrom-Json gives the date as a string in Windows PowerShell and as a date in PowerShell 7
+            $updated = $null
+            try {
+                $updated = if ($list.updated -is [datetime]) { $list.updated } elseif ("$($list.updated)") {
+                    [datetime]::Parse("$($list.updated)", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind) }
+            } catch { $updated = $null }
+            if ($null -ne $updated) {
+                $age = [int][math]::Floor(((Get-Date).ToUniversalTime() - $updated.ToUniversalTime()).TotalDays)
+                if ($age -ge $RetentionDays) {
+                    $expired.Add([pscustomobject]@{ Path = $file.FullName; Model = "$($list.model)"; Days = $age })
+                    continue
+                }
+            }
+        }
         foreach ($entry in @($list.files)) { if ($entry) { $entries.Add("$entry") } }
     }
-    return [pscustomobject]@{ Readable = $readable; Entries = $entries.ToArray() }
+    return [pscustomobject]@{ Readable = $readable; Entries = $entries.ToArray(); Expired = $expired.ToArray() }
 }
 
 function Get-DATSharedDriverCacheEntry {
@@ -14207,19 +14270,25 @@ function Remove-DATSharedDriverCacheUnused {
     .DESCRIPTION
         An entry another build holds the lock of is left for the next run, and so is everything
         when a model's list cannot be read. Temporary files left by an interrupted run are removed
-        after a day.
+        after a day. The list of a model that has not been built for -RetentionDays days (the
+        setting by default, 0 = never) is removed first, so the files only that model used go too.
     #>
     [CmdletBinding()]
     [OutputType([string[]])]
     param (
         [Parameter(Mandatory)][string]$Root,
-        [Parameter(Mandatory)][string]$OEM
+        [Parameter(Mandatory)][string]$OEM,
+        [int]$RetentionDays = (Get-DATSharedDriverCacheRetentionDays)
     )
     $removed = [System.Collections.Generic.List[string]]::new()
-    $references = Get-DATSharedDriverCacheReference -Root $Root -OEM $OEM
+    $references = Get-DATSharedDriverCacheReference -Root $Root -OEM $OEM -RetentionDays $RetentionDays
     if (-not $references.Readable) {
         Write-DATLogEntry -Value "[$OEM] Shared driver cache: a model's list of files could not be read -- nothing is removed from the cache this run" -Severity 2
         return $removed.ToArray()
+    }
+    foreach ($old in @($references.Expired)) {
+        Remove-Item -LiteralPath $old.Path -Force -ErrorAction SilentlyContinue
+        Write-DATLogEntry -Value "[$OEM] Shared driver cache: $($old.Model) has not been built for $($old.Days) days (the limit is $RetentionDays) -- its files in the cache no longer count as used" -Severity 1
     }
     $oemDir = Join-Path -Path $Root -ChildPath $OEM
     foreach ($entry in @(Get-DATSharedDriverCacheUnused -Entries @(Get-DATSharedDriverCacheEntry -Root $Root -OEM $OEM) -Referenced @($references.Entries))) {
@@ -14388,6 +14457,67 @@ function Remove-DATSharedDriverCacheFile {
             Unlock-DATSharedDriverCacheEntry -Lock $lock
         }
     }
+}
+
+function Get-DATSharedDriverCacheHPHash {
+    <#
+    .SYNOPSIS
+        Returns the hash HP publishes for a SoftPaq in its CVA file, from the metadata HPCMSL reads
+        (Get-HPSoftpaqMetadata): an object with Hash and Algorithm, SHA256 before MD5, or $null
+        when the CVA file has neither.
+    #>
+    [CmdletBinding()]
+    param ($Meta)
+    foreach ($candidate in @(@{ Algorithm = 'SHA256'; Keys = @('SoftPaqSHA256'); Length = 64 }, @{ Algorithm = 'MD5'; Keys = @('SoftPaqMD5'); Length = 32 })) {
+        $value = "$(Get-DATHPMetaValue -Meta $Meta -Keys $candidate.Keys)" -replace '[\s:-]', ''
+        if ($value -match "^[0-9a-fA-F]{$($candidate.Length)}$") { return [pscustomobject]@{ Hash = $value.ToUpperInvariant(); Algorithm = $candidate.Algorithm } }
+    }
+    return $null
+}
+
+function Test-DATSharedDriverCacheHPHash {
+    <#
+    .SYNOPSIS
+        Compares HP SoftPaqs with the hash in their CVA files. Returns the names (SP<number>) of
+        those that do not match; they are deleted, so they are neither run nor stored in the cache.
+    .DESCRIPTION
+        HP's catalog carries no hash, and HPCMSL's download does not compare the one in the CVA
+        file, so without this a SoftPaq is only checked for HP's signature. A SoftPaq whose CVA
+        file cannot be read or has no hash, or whose hash cannot be computed (MD5 on a FIPS host),
+        is left to the signature check alone, with a warning.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$SoftPaqIDs,
+        [Parameter(Mandatory)][string]$Directory
+    )
+    $mismatched = [System.Collections.Generic.List[string]]::new()
+    $verified = 0
+    foreach ($spId in @($SoftPaqIDs)) {
+        $file = Join-Path -Path $Directory -ChildPath "SP$spId.exe"
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+        $expected = $null
+        try { $expected = Get-DATSharedDriverCacheHPHash -Meta (Get-HPSoftpaqMetadata -Number $spId -MaxRetries 3) } catch {
+            Write-DATLogEntry -Value "[HP] SP$spId CVA file could not be read ($($_.Exception.Message)) -- its hash is not compared" -Severity 2
+            continue
+        }
+        if ($null -eq $expected) {
+            Write-DATLogEntry -Value "[HP] SP$spId CVA file has no hash -- only HP's signature is checked" -Severity 2
+            continue
+        }
+        $actual = Get-DATVerificationHash -FilePath $file -Algorithm $expected.Algorithm
+        if (-not $actual) {
+            Write-DATLogEntry -Value "[HP] SP$spId $($expected.Algorithm) hash could not be computed -- only HP's signature is checked" -Severity 2
+            continue
+        }
+        if ($actual -ieq $expected.Hash) { $verified++; continue }
+        Write-DATLogEntry -Value "[HP] SP$spId does not match the hash in its CVA file ($($expected.Algorithm) $actual, HP says $($expected.Hash))" -Severity 3
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+        $mismatched.Add("SP$spId")
+    }
+    Write-DATLogEntry -Value "[HP] CVA hash verified for $verified of $(@($SoftPaqIDs).Count) SoftPaq(s)" -Severity 1
+    return $mismatched.ToArray()
 }
 
 function Invoke-DATSharedDriverCacheDownload {
@@ -15392,6 +15522,7 @@ function Invoke-DATDellLatestDriverPackage {
 
     # -- Cadence gate: skip before any catalog download when within the update cadence window --
     $manifestKeyEarly = Get-DATDellLatestManifestKey -Model $Model -OSVersion $WindowsVersion -Build $WindowsBuild -Architecture $Architecture
+    if (Test-DATSharedDriverCacheEnabled) { Update-DATSharedDriverCacheReference -OEM 'Dell' -ModelKey $manifestKeyEarly -TempDirectory $TempDirectory }
     $entryEarly = (Get-DATDellLatestManifest)[$manifestKeyEarly]
     $cadence = Get-DATLatestDriverCadence
     if (-not $ForceRebuild -and $cadence -ne 'Off' -and $null -ne $entryEarly -and
@@ -15993,6 +16124,7 @@ function Invoke-DATLenovoLatestDriverPackage {
 
     # -- Cadence gate: skip before any catalog download when within the cadence window --
     $manifestKey = Get-DATLenovoLatestManifestKey -Model $Model -OSVersion $WindowsVersion -Build $WindowsBuild -Architecture $Architecture
+    if (Test-DATSharedDriverCacheEnabled) { Update-DATSharedDriverCacheReference -OEM 'Lenovo' -ModelKey $manifestKey -TempDirectory $TempDirectory }
     $manifest = Get-DATLenovoLatestManifest
     $entry = $manifest[$manifestKey]
     $cadence = Get-DATLatestDriverCadence
@@ -16832,6 +16964,7 @@ function Invoke-DATOEMDownloadModule {
 
             # ── Cadence gate: skip before SoftPaq discovery when within the update cadence window ──
             $spCadenceKey = Get-DATHPSoftPaqManifestKey -Model $Model -OSVersion $WindowsVersion -Build $WindowsBuild -Architecture $Architecture
+            if (Test-DATSharedDriverCacheEnabled) { Update-DATSharedDriverCacheReference -OEM 'HP' -ModelKey $spCadenceKey -TempDirectory $TempDirectory }
             $spCadenceEntry = (Get-DATHPSoftPaqManifest)[$spCadenceKey]
             $hpCadence = Get-DATLatestDriverCadence
             if (-not $ForceRebuild -and $hpCadence -ne 'Off' -and $null -ne $spCadenceEntry -and
@@ -17424,6 +17557,15 @@ New-HPDriverPack -Platform "$PlatformID" -Os "$HPOS" -OSVer "$WindowsBuild" -For
                 if ($hpCacheItems) { Remove-DATSharedDriverCacheFile -Items @($hpCacheItems | Where-Object { $unsignedSoftPaqs -contains $_.Name }) -OEM 'HP' -TempDirectory $TempDirectory }
                 Write-DATLogEntry -Value "[HP] Refusing to run $($unsignedSoftPaqs.Count) SoftPaq(s) not signed by HP: $($unsignedSoftPaqs -join ', '). They were deleted without being run; the next build downloads them again." -Severity 3
                 throw "HP SoftPaq signature check failed for $Model -- $($unsignedSoftPaqs -join ', ') not signed by HP"
+            }
+            # With the shared driver cache on, every SoftPaq is also compared with the hash in HP's CVA file
+            if ($hpCacheItems) {
+                $hpHashFailed = @(Test-DATSharedDriverCacheHPHash -SoftPaqIDs $successfulIDs -Directory $HPTempDirectory)
+                if ($hpHashFailed.Count -gt 0) {
+                    Remove-DATSharedDriverCacheFile -Items @($hpCacheItems | Where-Object { $hpHashFailed -contains $_.Name }) -OEM 'HP' -TempDirectory $TempDirectory
+                    Write-DATLogEntry -Value "[HP] Refusing to run $($hpHashFailed.Count) SoftPaq(s) that do not match the hash in HP's CVA file: $($hpHashFailed -join ', '). They were deleted without being run; the next build downloads them again." -Severity 3
+                    throw "HP SoftPaq hash check failed for $Model -- $($hpHashFailed -join ', ') do not match HP's CVA file"
+                }
             }
 
             # -- Step 2c: Scan every SoftPaq with Defender before any of them runs --

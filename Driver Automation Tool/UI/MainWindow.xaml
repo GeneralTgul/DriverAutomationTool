@@ -7975,6 +7975,42 @@
                                                 </StackPanel>
                                             </Grid>
 
+                                            <!-- Shared driver cache toggle (SharedDriverCache) and how long the files of a model that is no longer built are kept (SharedDriverCacheRetentionDays) -->
+                                            <Grid Margin="0,14,0,0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <CheckBox x:Name="chk_SharedDriverCache" Grid.Column="0"
+                                                          Style="{StaticResource ToggleSwitch}"
+                                                          IsChecked="False" AutomationProperties.Name="Shared driver cache"/>
+                                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="8,0,0,0">
+                                                    <TextBlock Text="Shared driver cache" FontSize="13"
+                                                               Foreground="{DynamicResource WindowForeground}"/>
+                                                    <TextBlock Text="Keeps one copy of every driver file downloaded for a Dell, HP or Lenovo Latest Drivers package in a DriverCache folder next to the temporary storage folder, and links it into each model that uses it, so a file several models share is downloaded and stored once. Cleaning temporary storage leaves the cache in place."
+                                                               FontSize="11" Foreground="{DynamicResource InputPlaceholder}" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                                                </StackPanel>
+                                            </Grid>
+                                            <Grid x:Name="grid_SharedDriverCacheRetention" Margin="0,10,0,0" Opacity="0.4">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="200"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <ComboBox x:Name="cmb_SharedDriverCacheRetention" Grid.Column="0" Height="34" IsEnabled="False"
+                                                          AutomationProperties.Name="Shared driver cache: remove the files of a model not built for">
+                                                    <ComboBoxItem Content="30 days" Tag="30"/>
+                                                    <ComboBoxItem Content="60 days" Tag="60"/>
+                                                    <ComboBoxItem Content="90 days (Default)" Tag="90" IsSelected="True"/>
+                                                    <ComboBoxItem Content="180 days" Tag="180"/>
+                                                    <ComboBoxItem Content="365 days" Tag="365"/>
+                                                    <ComboBoxItem Content="Never" Tag="0"/>
+                                                </ComboBox>
+                                                <TextBlock x:Name="lbl_SharedDriverCacheRetentionHint" Grid.Column="1" FontSize="11"
+                                                           Foreground="{DynamicResource InputPlaceholder}"
+                                                           VerticalAlignment="Center" Margin="12,0,0,0" TextWrapping="Wrap"
+                                                           Text="Cached files of a model that has not been built for this long are removed"/>
+                                            </Grid>
+
                                         </StackPanel>
                                     </Border>
 
