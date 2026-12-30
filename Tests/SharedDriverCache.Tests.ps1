@@ -2,8 +2,10 @@
     Tests for the functions of the shared driver cache: the setting, where the cache is, the key of
     a file per OEM, the integrity check, hard link or copy, storing a file, the models' lists of
     files, the cleanup and the lock. Then the two calls an HP SoftPaqs build makes (take from the
-    cache before the downloads, store after the checks), the call a Dell or Lenovo build makes, and
-    that the three builds call them.
+    cache before the downloads, store after the checks), the call a Dell or Lenovo build makes, the
+    list of a model that is no longer built (it stops counting after the retention time), the
+    comparison of an HP SoftPaq with the hash in its CVA file, that the three builds call them, and
+    the two settings in the window (Common Settings).
     Plain PowerShell, no Pester needed. Runs in Windows PowerShell 5.1 and PowerShell 7:
         powershell -NoProfile -File .\Tests\SharedDriverCache.Tests.ps1
     Nothing is downloaded: the files are a few made-up bytes.
@@ -13,7 +15,8 @@ $psm1 = Join-Path (Join-Path (Join-Path (Join-Path (Split-Path $PSScriptRoot -Pa
 $real = @('Test-DATSharedDriverCacheEnabled', 'Get-DATSharedDriverCacheRoot', 'Get-DATSharedDriverCacheKey', 'Get-DATSharedDriverCachePath', 'Test-DATSharedDriverCacheFile',
     'Lock-DATSharedDriverCacheEntry', 'Unlock-DATSharedDriverCacheEntry', 'Copy-DATSharedDriverCacheFile', 'Add-DATSharedDriverCacheFile', 'Get-DATSharedDriverCacheReferencePath',
     'Set-DATSharedDriverCacheReference', 'Get-DATSharedDriverCacheReference', 'Get-DATSharedDriverCacheEntry', 'Get-DATSharedDriverCacheUnused', 'Remove-DATSharedDriverCacheUnused',
-    'Restore-DATSharedDriverCacheFile', 'Save-DATSharedDriverCacheFile', 'Remove-DATSharedDriverCacheFile', 'Invoke-DATSharedDriverCacheDownload', 'Get-DATVerificationHash')
+    'Restore-DATSharedDriverCacheFile', 'Save-DATSharedDriverCacheFile', 'Remove-DATSharedDriverCacheFile', 'Invoke-DATSharedDriverCacheDownload', 'Get-DATVerificationHash',
+    'Get-DATSharedDriverCacheRetentionDays', 'Update-DATSharedDriverCacheReference', 'Get-DATSharedDriverCacheHPHash', 'Test-DATSharedDriverCacheHPHash', 'Get-DATHPMetaValue')
 $tree = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $psm1), [ref]$null, [ref]$null)
 $moduleFunctions = @{}
 foreach ($f in $tree.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { $moduleFunctions[$f.Name] = $f.Extent.Text }
@@ -304,6 +307,127 @@ try {
     $null = Invoke-DATSharedDriverCacheDownload -Items @($newer) -DestinationDirectory $t16 -OEM 'Lenovo' -Model 'ThinkPad T16' -ModelKey 'Lenovo|T16' -TempDirectory $temp
     Assert-That (($script:Asked -join ',') -eq 'n3hku11w.exe') 'a new version of a package with the same file name is downloaded, not taken from the cache'
 
+    Write-Host 'The retention setting: 90 days by default'
+    $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1 }
+    Assert-That ((Get-DATSharedDriverCacheRetentionDays) -eq 90) 'no value: 90 days'
+    foreach ($case in @(@{ Value = 30; Want = 30 }, @{ Value = '180'; Want = 180 }, @{ Value = 0; Want = 0 }, @{ Value = -5; Want = 90 }, @{ Value = 'soon'; Want = 90 }, @{ Value = ''; Want = 90 })) {
+        $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1; SharedDriverCacheRetentionDays = $case.Value }
+        Assert-That ((Get-DATSharedDriverCacheRetentionDays) -eq $case.Want) "value '$($case.Value)': $($case.Want)$(if ($case.Want -eq 0) { ' (lists never expire)' })"
+    }
+    $global:RegPath = ''
+    Assert-That ((Get-DATSharedDriverCacheRetentionDays) -eq 90) 'no registry path: 90 days'
+    $global:RegPath = 'HKLM:\SOFTWARE\DriverAutomationTool'
+    $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1 }
+
+    Write-Host 'A model that has not been built for the retention time no longer counts'
+    $old = Join-Path $root 'Retention'
+    $oldDell = Join-Path $old 'Dell'
+    function Set-ListAge([string]$ModelKey, [double]$Days, [switch]$NoDate) {
+        $path = Get-DATSharedDriverCacheReferencePath -Root $old -OEM 'Dell' -ModelKey $ModelKey
+        $list = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        $content = [ordered]@{ model = "$($list.model)"; updated = (Get-Date).AddDays(-$Days).ToString('o'); files = @($list.files | ForEach-Object { "$_" }) }
+        if ($NoDate) { $content.Remove('updated') }
+        Set-Content -LiteralPath $path -Value ($content | ConvertTo-Json -Depth 4) -Encoding UTF8
+    }
+    function New-RetentionCache {
+        if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
+        foreach ($key in 'SHARED', 'ONLYOLD', 'ONLYNEW') { New-TestFile (Join-Path (Join-Path $oldDell $key) "$key.EXE") "DUP $key" }
+        Set-DATSharedDriverCacheReference -Root $old -OEM 'Dell' -ModelKey 'Dell|Old model' -Entries @('SHARED/SHARED.EXE', 'ONLYOLD/ONLYOLD.EXE')
+        Set-DATSharedDriverCacheReference -Root $old -OEM 'Dell' -ModelKey 'Dell|New model' -Entries @('SHARED/SHARED.EXE', 'ONLYNEW/ONLYNEW.EXE')
+    }
+    $oldList = Get-DATSharedDriverCacheReferencePath -Root $old -OEM 'Dell' -ModelKey 'Dell|Old model'
+    New-RetentionCache; Set-ListAge 'Dell|Old model' 100
+    $references = Get-DATSharedDriverCacheReference -Root $old -OEM 'Dell'
+    Assert-That ($references.Entries.Count -eq 4 -and @($references.Expired).Count -eq 0) 'without a retention time every list counts, however old'
+    $references = Get-DATSharedDriverCacheReference -Root $old -OEM 'Dell' -RetentionDays 90
+    Assert-That ((($references.Entries | Sort-Object) -join ',') -eq 'ONLYNEW/ONLYNEW.EXE,SHARED/SHARED.EXE') '90 days: the files of a list that is 100 days old are not counted'
+    Assert-That (@($references.Expired).Count -eq 1 -and $references.Expired[0].Model -eq 'Dell|Old model' -and $references.Expired[0].Days -eq 100 -and $references.Expired[0].Path -eq $oldList) 'and the list is reported as expired, with the model and its age'
+    Assert-That ($references.Readable) 'the lists are still readable'
+    $script:Log.Clear()
+    $removed = @(Remove-DATSharedDriverCacheUnused -Root $old -OEM 'Dell')
+    Assert-That (($removed -join ',') -eq 'ONLYOLD/ONLYOLD.EXE') 'the cleanup removes the file only the old model used (the setting, 90 days by default)'
+    Assert-That ((Test-Path -LiteralPath (Join-Path (Join-Path $oldDell 'SHARED') 'SHARED.EXE')) -and (Test-Path -LiteralPath (Join-Path (Join-Path $oldDell 'ONLYNEW') 'ONLYNEW.EXE'))) 'the file both models used and the other model''s file are still there'
+    Assert-That (-not (Test-Path -LiteralPath $oldList)) 'the expired list is removed'
+    Assert-That (($script:Log -join "`n") -match 'Dell\|Old model has not been built for 100 days \(the limit is 90\)') 'the log says which model and why'
+    New-RetentionCache; Set-ListAge 'Dell|Old model' 89
+    $removed = @(Remove-DATSharedDriverCacheUnused -Root $old -OEM 'Dell')
+    Assert-That ($removed.Count -eq 0 -and (Test-Path -LiteralPath $oldList)) '89 days old: nothing is removed'
+    New-RetentionCache; Set-ListAge 'Dell|Old model' 40
+    $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1; SharedDriverCacheRetentionDays = 30 }
+    $removed = @(Remove-DATSharedDriverCacheUnused -Root $old -OEM 'Dell')
+    Assert-That (($removed -join ',') -eq 'ONLYOLD/ONLYOLD.EXE') 'the setting 30 days: a list that is 40 days old no longer counts'
+    New-RetentionCache; Set-ListAge 'Dell|Old model' 4000
+    $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1; SharedDriverCacheRetentionDays = 0 }
+    $removed = @(Remove-DATSharedDriverCacheUnused -Root $old -OEM 'Dell')
+    Assert-That ($removed.Count -eq 0 -and (Test-Path -LiteralPath $oldList)) 'the setting 0: a list never expires'
+    $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1 }
+    New-RetentionCache; Set-ListAge 'Dell|Old model' 100 -NoDate
+    $removed = @(Remove-DATSharedDriverCacheUnused -Root $old -OEM 'Dell')
+    Assert-That ($removed.Count -eq 0 -and (Test-Path -LiteralPath $oldList)) 'a list without a date counts: nothing is removed'
+    New-RetentionCache; Set-ListAge 'Dell|Old model' 100; Set-ListAge 'Dell|New model' 100
+    Set-Content -LiteralPath (Join-Path (Join-Path $oldDell '_References') 'broken.json') -Value '{ not json' -Encoding ASCII
+    $removed = @(Remove-DATSharedDriverCacheUnused -Root $old -OEM 'Dell')
+    Assert-That ($removed.Count -eq 0 -and (Test-Path -LiteralPath $oldList)) 'a list that cannot be read: nothing is removed, and no expired list either'
+
+    Write-Host 'A build that starts marks the model''s list as used'
+    New-RetentionCache; Set-ListAge 'Dell|Old model' 100
+    $global:TempDirectory = Join-Path $old 'Temp'
+    $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1; SharedDriverCachePath = $old }
+    Update-DATSharedDriverCacheReference -OEM 'Dell' -ModelKey 'Dell|Old model'
+    $references = Get-DATSharedDriverCacheReference -Root $old -OEM 'Dell' -RetentionDays 90
+    Assert-That (@($references.Expired).Count -eq 0 -and $references.Entries.Count -eq 4) 'a list that was 100 days old counts again'
+    $touched = Get-Content -LiteralPath $oldList -Raw | ConvertFrom-Json
+    Assert-That ((@($touched.files) -join ',') -eq 'ONLYOLD/ONLYOLD.EXE,SHARED/SHARED.EXE' -and "$($touched.model)" -eq 'Dell|Old model') 'with the same files and model as before'
+    $removed = @(Remove-DATSharedDriverCacheUnused -Root $old -OEM 'Dell')
+    Assert-That ($removed.Count -eq 0) 'so the cleanup leaves its files'
+    $listsBefore = @(Get-ChildItem -LiteralPath (Join-Path $oldDell '_References') -File).Count
+    Update-DATSharedDriverCacheReference -OEM 'Dell' -ModelKey 'Dell|Never built'
+    Assert-That (@(Get-ChildItem -LiteralPath (Join-Path $oldDell '_References') -File).Count -eq $listsBefore) 'a model without a list gets none'
+    Set-Content -LiteralPath $oldList -Value '{ not json' -Encoding ASCII
+    $script:Log.Clear()
+    Update-DATSharedDriverCacheReference -OEM 'Dell' -ModelKey 'Dell|Old model'
+    Assert-That (($script:Log -join "`n") -match 'could not be marked as used') 'a list that cannot be read is left, with a warning, and the build goes on'
+    $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1 }
+    $global:TempDirectory = $temp
+
+    Write-Host 'HP SoftPaqs: the hash in the CVA file'
+    $cvaDir = Join-Path $root 'Cva'
+    foreach ($n in '170001', '170002', '170003', '170004', '170005', '170006') { New-TestFile (Join-Path $cvaDir "SP$n.exe") "SoftPaq $n" }
+    $md5 = { param($n) (Get-FileHash -LiteralPath (Join-Path $cvaDir "SP$n.exe") -Algorithm MD5).Hash }
+    # What HPCMSL returns for a CVA file: a table of sections, each a table of keys
+    $script:Cva = @{
+        '170001' = @{ 'Software Title' = @{ US = 'Graphics' }; 'Softpaq' = @{ SoftpaqNumber = 'SP170001'; SoftPaqMD5 = (& $md5 '170001'); SoftPaqSHA256 = (Get-Sha (Join-Path $cvaDir 'SP170001.exe')).ToLower() } }
+        '170002' = @{ 'Softpaq' = @{ SoftpaqNumber = 'SP170002'; SoftPaqMD5 = (& $md5 '170002') } }
+        '170003' = @{ 'Softpaq' = @{ SoftpaqNumber = 'SP170003'; SoftPaqSHA256 = ('0' * 64) } }
+        '170004' = @{ 'Softpaq' = @{ SoftpaqNumber = 'SP170004' }; 'General' = @{ Version = '1.0' } }
+        '170006' = @{ 'Softpaq' = @{ SoftpaqNumber = 'SP170006'; SoftPaqMD5 = ('f' * 32); SoftPaqSHA256 = (Get-Sha (Join-Path $cvaDir 'SP170006.exe')) } }
+    }
+    function Get-HPSoftpaqMetadata { param($Number, $MaxRetries) if (-not $script:Cva.ContainsKey("$Number")) { throw 'the CVA file was not found' }; $script:Cva["$Number"] }
+    $found = Get-DATSharedDriverCacheHPHash -Meta $script:Cva['170001']
+    Assert-That ($found.Algorithm -eq 'SHA256' -and $found.Hash -eq (Get-Sha (Join-Path $cvaDir 'SP170001.exe'))) 'SHA256 is taken before MD5, from the Softpaq section'
+    $found = Get-DATSharedDriverCacheHPHash -Meta $script:Cva['170002']
+    Assert-That ($found.Algorithm -eq 'MD5' -and $found.Hash -eq (& $md5 '170002')) 'MD5 when the CVA file has no SHA256'
+    Assert-That ($null -eq (Get-DATSharedDriverCacheHPHash -Meta $script:Cva['170004']) -and $null -eq (Get-DATSharedDriverCacheHPHash -Meta $null)) 'no hash in the CVA file, or no CVA file: nothing'
+    Assert-That ($null -eq (Get-DATSharedDriverCacheHPHash -Meta @{ 'Softpaq' = @{ SoftPaqSHA256 = 'not a hash'; SoftPaqMD5 = '1234' } })) 'a value that is not a hash of the right length is not used'
+    $script:Log.Clear()
+    $bad = @(Test-DATSharedDriverCacheHPHash -SoftPaqIDs @('170001', '170002', '170003', '170004', '170005', '170006', '179999') -Directory $cvaDir)
+    Assert-That (($bad -join ',') -eq 'SP170003') 'only the SoftPaq whose hash differs from its CVA file is refused'
+    Assert-That (-not (Test-Path -LiteralPath (Join-Path $cvaDir 'SP170003.exe'))) 'and it is deleted, so it is neither run nor stored'
+    Assert-That (@('170001', '170002', '170004', '170005', '170006' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $cvaDir "SP$_.exe")) }).Count -eq 0) 'the others are left in place'
+    $logText = $script:Log -join "`n"
+    Assert-That ($logText -match '3 \[HP\] SP170003 does not match the hash in its CVA file \(SHA256 ') 'the log says which SoftPaq failed, as an error'
+    Assert-That ($logText -match '2 \[HP\] SP170004 CVA file has no hash -- only HP''s signature is checked') 'a CVA file without a hash: a warning, the signature is the check'
+    Assert-That ($logText -match '2 \[HP\] SP170005 CVA file could not be read \(the CVA file was not found\)') 'a CVA file that cannot be read: a warning'
+    Assert-That ($logText -match '1 \[HP\] CVA hash verified for 3 of 7 SoftPaq\(s\)') 'the log says how many were verified (a SoftPaq that was not downloaded is not looked up)'
+    Assert-That ($logText -notmatch 'SP179999') 'a SoftPaq that is not in the folder is left alone'
+    $bad = @(Test-DATSharedDriverCacheHPHash -SoftPaqIDs @() -Directory $cvaDir)
+    Assert-That ($bad.Count -eq 0) 'no SoftPaqs: nothing to refuse'
+    # A refused SoftPaq also leaves the cache, with the call the build makes
+    $hpRefused = [pscustomobject]@{ FileName = 'SP170003.exe'; Name = 'SP170003'; CacheKey = (Get-DATSharedDriverCacheKey -OEM 'HP' -Identifier '170003') }
+    New-TestFile (Join-Path (Join-Path $hpCache 'sp170003') 'SP170003.exe') 'SoftPaq 170003, wrong from the start'
+    Remove-DATSharedDriverCacheFile -Items @(@($hpRefused) | Where-Object { @('SP170003') -contains $_.Name }) -OEM 'HP' -TempDirectory $temp
+    Assert-That (-not (Test-Path -LiteralPath (Join-Path (Join-Path $hpCache 'sp170003') 'SP170003.exe'))) 'a SoftPaq that was wrong when it was stored is removed from the cache'
+
     Write-Host 'The three Latest Drivers builds call the cache, and only behind the setting'
     $dell = $moduleFunctions['Invoke-DATDellLatestDriverPackage']; $lenovo = $moduleFunctions['Invoke-DATLenovoLatestDriverPackage']; $hp = $moduleFunctions['Invoke-DATOEMDownloadModule']
     foreach ($build in @(@{ Name = 'Dell'; Text = $dell; Items = '$dellCacheItems' }, @{ Name = 'Lenovo'; Text = $lenovo; Items = '$lnvCacheItems' }, @{ Name = 'HP'; Text = $hp; Items = '$hpCacheItems' })) {
@@ -311,7 +435,8 @@ try {
         Assert-That ($build.Text -match "$items = \`$null\s+if \(Test-DATSharedDriverCacheEnabled\) \{\s+$items = ") "$($build.Name): the items are only made when the setting is on"
         Assert-That ($build.Text -match "if \($items -and -not \`$global:DATDriverPackExplorerRun\) \{ \`$null = Save-DATSharedDriverCacheFile -Items $items ") "$($build.Name): the downloads are stored after the build's checks, and only with the setting on"
         $uses = @([regex]::Matches($build.Text, '(?m)^.*SharedDriverCache.*$') | ForEach-Object { $_.Value } | Where-Object { $_ -notmatch '^\s*#' })
-        $guarded = @($uses | Where-Object { $_ -match "if \($items" -or $_ -match 'if \(Test-DATSharedDriverCacheEnabled\)' -or $_ -match "^\s+(\`$null = Restore-|$items = |CacheKey = |\`$downloadedFileNames = Invoke-DATSharedDriverCacheDownload)" })
+        $guarded = @($uses | Where-Object { $_ -match "if \($items" -or $_ -match 'if \(Test-DATSharedDriverCacheEnabled\)' -or $_ -match "^\s+(\`$null = Restore-|$items = |CacheKey = |\`$downloadedFileNames = Invoke-DATSharedDriverCacheDownload)" -or
+            $_ -match '^\s+(\$hpHashFailed = @\(Test-DATSharedDriverCacheHPHash |Remove-DATSharedDriverCacheFile -Items @\(\$hpCacheItems \| Where-Object \{ \$hpHashFailed -contains)' })
         Assert-That ($uses.Count -ge 4 -and $uses.Count -eq $guarded.Count) "$($build.Name): every line that touches the cache is behind the setting ($($uses.Count) lines)"
     }
     Assert-That ($dell -match 'if \(\$dellCacheItems\) \{\s+\$downloadedFileNames = Invoke-DATSharedDriverCacheDownload -Items \$dellCacheItems -DestinationDirectory \$dupDir' -and $dell -match '\} else \{\s+\$downloadedFileNames = Invoke-DATConcurrentDriverDownload -Items \$dellDownloadItems') 'Dell: the cache in front of the downloader with the setting on, the downloader as it was with it off'
@@ -319,6 +444,78 @@ try {
     Assert-That ($hp.IndexOf('Restore-DATSharedDriverCacheFile -Items $hpCacheItems') -gt 0 -and $hp.IndexOf('Restore-DATSharedDriverCacheFile -Items $hpCacheItems') -lt $hp.IndexOf('# Build queue of SoftPaqs to download (skip cached)')) 'HP: cached SoftPaqs are put in place before the download queue is built'
     Assert-That ($hp.IndexOf('Save-DATSharedDriverCacheFile -Items $hpCacheItems') -gt $hp.IndexOf('Step 2c: Scan every SoftPaq with Defender')) 'HP: SoftPaqs are stored after the signature check and the Defender scan'
     Assert-That ($hp -match 'if \(\$hpCacheItems\) \{ Remove-DATSharedDriverCacheFile -Items @\(\$hpCacheItems \| Where-Object \{ \$unsignedSoftPaqs -contains \$_\.Name \}\)') 'HP: a SoftPaq that is not signed by HP is removed from the cache too'
+    foreach ($build in @(@{ Name = 'Dell'; Text = $dell; Key = '$manifestKeyEarly'; Gate = '$entryEarly = ' }, @{ Name = 'Lenovo'; Text = $lenovo; Key = '$manifestKey'; Gate = '$manifest = Get-DATLenovoLatestManifest' }, @{ Name = 'HP'; Text = $hp; Key = '$spCadenceKey'; Gate = '$spCadenceEntry = ' })) {
+        $line = "if (Test-DATSharedDriverCacheEnabled) { Update-DATSharedDriverCacheReference -OEM '$($build.Name)' -ModelKey $($build.Key) -TempDirectory `$TempDirectory }"
+        $at = $build.Text.IndexOf($line)
+        Assert-That ($at -gt 0 -and $at -lt $build.Text.IndexOf($build.Gate) -and $at -lt $build.Text.IndexOf('update cadence for $Model')) "$($build.Name): the model's list is marked as used before the build can end early, and only with the setting on"
+    }
+    $hashAt = $hp.IndexOf('$hpHashFailed = @(Test-DATSharedDriverCacheHPHash -SoftPaqIDs $successfulIDs -Directory $HPTempDirectory)')
+    Assert-That ($hashAt -gt $hp.IndexOf('HP SoftPaq signature check failed for $Model') -and $hashAt -lt $hp.IndexOf('Step 2c: Scan every SoftPaq with Defender') -and $hashAt -lt $hp.IndexOf('Save-DATSharedDriverCacheFile -Items $hpCacheItems')) 'HP: the CVA hash is compared after the signature check, before the Defender scan and before anything is stored or run'
+    Assert-That ($hp -match 'if \(\$hpCacheItems\) \{\s+\$hpHashFailed = @\(Test-DATSharedDriverCacheHPHash [^\n]+\s+if \(\$hpHashFailed\.Count -gt 0\) \{\s+Remove-DATSharedDriverCacheFile -Items @\(\$hpCacheItems \| Where-Object \{ \$hpHashFailed -contains \$_\.Name \}\)[^\n]+\s+Write-DATLogEntry [^\n]+\s+throw "HP SoftPaq hash check failed for \$Model') 'HP: only with the setting on, and a SoftPaq that fails is removed from the cache and stops the model'
+
+    Write-Host 'The window: the setting and the retention time in Common Settings'
+    $uiDir = Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'Driver Automation Tool') 'UI'
+    $xamlText = Get-Content -LiteralPath (Join-Path $uiDir 'MainWindow.xaml') -Raw
+    $xaml = [xml]$xamlText
+    $named = @{}
+    foreach ($node in $xaml.SelectNodes('//*')) { $n = $node.GetAttribute('Name', 'http://schemas.microsoft.com/winfx/2006/xaml'); if ($n) { $named[$n] = 1 + [int]$named[$n] } }
+    Assert-That (@('chk_SharedDriverCache', 'cmb_SharedDriverCacheRetention', 'grid_SharedDriverCacheRetention', 'lbl_SharedDriverCacheRetentionHint' | Where-Object { $named[$_] -ne 1 }).Count -eq 0) 'the window has the toggle, the list, its row and its hint, each once'
+    $toggle = $xaml.SelectSingleNode("//*[@*[local-name()='Name']='chk_SharedDriverCache']")
+    $combo = $xaml.SelectSingleNode("//*[@*[local-name()='Name']='cmb_SharedDriverCacheRetention']")
+    Assert-That ($toggle.IsChecked -eq 'False' -and $combo.IsEnabled -eq 'False') 'off by default, and the list is disabled while it is off'
+    $comboItems = @($combo.ChildNodes | Where-Object { $_.LocalName -eq 'ComboBoxItem' })
+    Assert-That ((@($comboItems | ForEach-Object { $_.Tag }) -join ',') -eq '30,60,90,180,365,0') 'the list offers 30, 60, 90, 180 and 365 days and Never'
+    Assert-That (@($comboItems | Where-Object { $_.IsSelected -eq 'True' }).Count -eq 1 -and @($comboItems | Where-Object { $_.IsSelected -eq 'True' })[0].Tag -eq '90') '90 days is the default'
+    Assert-That ($xamlText.IndexOf('x:Name="chk_SharedDriverCache"') -gt $xamlText.IndexOf('x:Name="chk_CleanTempOnExit"') -and $xamlText.IndexOf('x:Name="chk_SharedDriverCache"') -lt $xamlText.IndexOf('<!-- DAT API Catalog Source -->')) 'they are in the storage card, below Clean temporary storage on exit'
+    # The block of the window's code that loads and saves the two values, run with stand-ins for the controls
+    $uiText = Get-Content -LiteralPath (Join-Path $uiDir 'MainApplication.ps1') -Raw
+    $blockStart = $uiText.IndexOf("`$chk_SharedDriverCache = `$Window.FindName('chk_SharedDriverCache')")
+    $blockEnd = $uiText.IndexOf("    Update-DATSharedDriverCacheState`n}", $blockStart)
+    if ($blockEnd -lt 0) { $blockEnd = $uiText.IndexOf("    Update-DATSharedDriverCacheState`r`n}", $blockStart) }
+    Assert-That ($blockStart -gt 0 -and $blockEnd -gt $blockStart) 'the window''s code has the block for the two controls'
+    $block = $uiText.Substring($blockStart, $uiText.IndexOf('}', $blockEnd) + 1 - $blockStart)
+    $script:Saved = [System.Collections.Generic.List[string]]::new()
+    function Set-DATRegistryValue { param($Name, $Value, $Type) $script:Saved.Add("$Name=$Value ($Type)") }
+    function Write-DATActivityLog { param($Message, $Level) $script:Log.Add("activity $Message") }
+    function New-TestControl {
+        $control = [pscustomobject]@{ IsChecked = $false; IsEnabled = $false; Opacity = 0.4; Text = 'hint'; Items = @(); SelectedItem = $null; Handler = $null }
+        $control | Add-Member -MemberType ScriptMethod -Name Add_Click -Value { param($h) $this.Handler = $h }
+        $control | Add-Member -MemberType ScriptMethod -Name Add_SelectionChanged -Value { param($h) $this.Handler = $h }
+        $control
+    }
+    function Open-TestWindow($Registry) {
+        $global:TestRegistry = $Registry
+        $script:Saved.Clear()
+        $script:Controls = @{ chk_SharedDriverCache = (New-TestControl); cmb_SharedDriverCacheRetention = (New-TestControl); grid_SharedDriverCacheRetention = (New-TestControl); lbl_SharedDriverCacheRetentionHint = (New-TestControl) }
+        $script:Controls.cmb_SharedDriverCacheRetention.Items = @($comboItems | ForEach-Object { [pscustomobject]@{ Content = $_.Content; Tag = $_.Tag } })
+        $script:Controls.cmb_SharedDriverCacheRetention.SelectedItem = @($script:Controls.cmb_SharedDriverCacheRetention.Items | Where-Object { $_.Tag -eq '90' })[0]
+        $Window = [pscustomobject]@{ }
+        $Window | Add-Member -MemberType ScriptMethod -Name FindName -Value { param($n) $script:Controls[$n] }
+        . ([scriptblock]::Create($block))
+    }
+    . Open-TestWindow ([pscustomobject]@{ })
+    $c = $script:Controls
+    Assert-That ($c.chk_SharedDriverCache.IsChecked -eq $false -and $c.cmb_SharedDriverCacheRetention.IsEnabled -eq $false -and $c.grid_SharedDriverCacheRetention.Opacity -eq 0.4) 'no saved values: the toggle is off and the list is disabled and dimmed'
+    Assert-That ($c.cmb_SharedDriverCacheRetention.SelectedItem.Tag -eq '90' -and $script:Saved.Count -eq 0) 'the list shows 90 days, and opening the window saves nothing'
+    $c.chk_SharedDriverCache.IsChecked = $true; & $c.chk_SharedDriverCache.Handler
+    Assert-That (($script:Saved -join ';') -eq 'SharedDriverCache=1 (DWord)' -and $c.cmb_SharedDriverCacheRetention.IsEnabled -eq $true -and $c.grid_SharedDriverCacheRetention.Opacity -eq 1.0) 'switching it on saves SharedDriverCache = 1 and enables the list'
+    $c.cmb_SharedDriverCacheRetention.SelectedItem = @($c.cmb_SharedDriverCacheRetention.Items | Where-Object { $_.Tag -eq '180' })[0]; & $c.cmb_SharedDriverCacheRetention.Handler
+    Assert-That ($script:Saved[-1] -eq 'SharedDriverCacheRetentionDays=180 (DWord)') 'choosing 180 days saves SharedDriverCacheRetentionDays = 180'
+    $c.cmb_SharedDriverCacheRetention.SelectedItem = @($c.cmb_SharedDriverCacheRetention.Items | Where-Object { $_.Tag -eq '0' })[0]; & $c.cmb_SharedDriverCacheRetention.Handler
+    Assert-That ($script:Saved[-1] -eq 'SharedDriverCacheRetentionDays=0 (DWord)') 'choosing Never saves 0'
+    $c.chk_SharedDriverCache.IsChecked = $false; & $c.chk_SharedDriverCache.Handler
+    Assert-That ($script:Saved[-1] -eq 'SharedDriverCache=0 (DWord)' -and $c.cmb_SharedDriverCacheRetention.IsEnabled -eq $false) 'switching it off saves 0 and disables the list'
+    . Open-TestWindow ([pscustomobject]@{ SharedDriverCache = 1; SharedDriverCacheRetentionDays = 30 })
+    $c = $script:Controls
+    Assert-That ($c.chk_SharedDriverCache.IsChecked -eq $true -and $c.cmb_SharedDriverCacheRetention.IsEnabled -eq $true -and $c.cmb_SharedDriverCacheRetention.SelectedItem.Tag -eq '30' -and $script:Saved.Count -eq 0) 'saved values on and 30 days: the window shows them'
+    foreach ($days in '30', '60', '90', '180', '365', '0') {
+        $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1; SharedDriverCacheRetentionDays = [int]$days }
+        Assert-That ((Get-DATSharedDriverCacheRetentionDays) -eq [int]$days) "the build reads the list's value $days as $days days"
+    }
+    . Open-TestWindow ([pscustomobject]@{ SharedDriverCache = 1; SharedDriverCacheRetentionDays = 45 })
+    $c = $script:Controls
+    Assert-That ($null -eq $c.cmb_SharedDriverCacheRetention.SelectedItem -and $c.lbl_SharedDriverCacheRetentionHint.Text -match 'Set to 45 days in the registry' -and $script:Saved.Count -eq 0) 'a value the list does not have is left as it is, and the hint says so'
+    $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1 }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
 }

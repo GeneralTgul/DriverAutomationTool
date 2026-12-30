@@ -6,7 +6,9 @@
     function that copies from that folder and counts what it was asked for. Checked: a DUP two
     models share is downloaded once and both get it, a damaged file in the cache is found and
     downloaded again, the cleanup removes only what no model uses, emptying the temp folder leaves
-    the cache, two processes at once do not damage it, and with the setting off nothing changes.
+    the cache, a model that has not been built for the retention time stops counting while a
+    build that ends early as unchanged still counts, two processes at once do not damage it, and
+    with the setting off nothing changes.
     Plain PowerShell, no Pester needed. Runs in Windows PowerShell 5.1 and PowerShell 7:
         powershell -NoProfile -File .\Tests\SharedDriverCacheDownload.Tests.ps1
     With -BaselineModule <path to another DriverAutomationToolCore.psm1>, for example upstream's,
@@ -134,13 +136,13 @@ function Set-TestFolders([string]$Root) {
     foreach ($d in $global:TestSource, $global:TempDirectory, $global:SettingsDirectory, $global:LogDirectory) { New-Item -Path $d -ItemType Directory -Force | Out-Null }
 }
 # One Dell Latest Drivers build of a model. Returns the log of that build.
-function Invoke-TestBuild([string]$SystemId) {
+function Invoke-TestBuild([string]$SystemId, [switch]$NoForce) {
     $model = $global:TestCatalog[$SystemId].Model
     $out = Join-Path (Join-Path $global:TestRoot 'Out') $SystemId
     New-Item -Path $out -ItemType Directory -Force | Out-Null
     $global:TestLog.Clear()
     $null = Invoke-DATDellLatestDriverPackage -Model $model -SystemSKU $SystemId -WindowsVersion 'Windows 11' -WindowsBuild '26H2' -Architecture 'x64' `
-        -TempDirectory $global:TempDirectory -DownloadDestination $out -RunningMode 'Download Only' -ForceRebuild
+        -TempDirectory $global:TempDirectory -DownloadDestination $out -RunningMode 'Download Only' -ForceRebuild:(-not $NoForce)
     @($global:TestLog)
 }
 function Get-DupFolder([string]$SystemId) {
@@ -284,6 +286,52 @@ try {
     Assert-That ($global:TestFetched[$shared.File] -eq $before[$shared.File] -and $global:TestFetched[$chipset.File] -eq $before[$chipset.File]) 'after the temp folder is emptied the model is built without any download'
     Assert-That (($log -join "`n") -match 'Shared driver cache: 2 of 2 driver file\(s\) taken from the cache, 0 to download') 'the log says both DUPs came from the cache'
     Assert-That (Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path (Join-Path $global:TestRoot 'Out') '0CB1') 'Extracted') 'DATDriverManifest.json')) 'and the package is built'
+
+    Write-Host 'A model that has not been built for the retention time no longer counts'
+    $null = Invoke-TestBuild '0CB0'
+    $listOf = { param($id) Get-DATSharedDriverCacheReferencePath -Root $cacheRoot -OEM 'Dell' -ModelKey (Get-DATDellLatestManifestKey -Model $global:TestCatalog[$id].Model -OSVersion 'Windows 11' -Build '26H2' -Architecture 'x64') }
+    function Set-ListAge([string]$Id, [double]$Days) {
+        $path = & $listOf $Id
+        $list = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        Set-Content -LiteralPath $path -Encoding UTF8 -Value ([ordered]@{ model = "$($list.model)"; updated = (Get-Date).AddDays(-$Days).ToString('o'); files = @($list.files | ForEach-Object { "$_" }) } | ConvertTo-Json -Depth 4)
+    }
+    $dupsInCache = { @(Get-RelativeFiles $cacheDell | Where-Object { $_ -like '*.EXE' }) }
+    Assert-That ((Test-Path -LiteralPath (& $listOf '0CB0')) -and (& $dupsInCache).Count -eq 3) 'both models have a list, and the cache has their three DUPs'
+    Set-ListAge '0CB0' 89
+    $null = Invoke-TestBuild '0CB1'
+    Assert-That ((& $dupsInCache).Count -eq 3) 'the other model was built 89 days ago: its DUP stays (90 days by default)'
+    Set-ListAge '0CB0' 100
+    $before = @{} + $global:TestFetched
+    # Download Only counts a package as still there when its folder holds a file
+    Set-Content -LiteralPath (Join-Path (Join-Path (Join-Path $global:TestRoot 'Out') '0CB0') 'package.txt') -Value 'the package of the last build' -Encoding ASCII
+    $log = Invoke-TestBuild '0CB0' -NoForce
+    Assert-That (($log -join "`n") -match 'Latest driver set unchanged since last build for Latitude 5550') 'a build of that model ends early: its driver set is unchanged'
+    Assert-That ($global:TestFetched[$audioNew.File] -eq $before[$audioNew.File]) 'and downloads nothing'
+    $null = Invoke-TestBuild '0CB1'
+    Assert-That ((& $dupsInCache).Count -eq 3 -and (Test-Path -LiteralPath (& $listOf '0CB0'))) 'but it marked the list as used, so the model still counts and its DUP stays'
+    Set-ListAge '0CB0' 100
+    $log = Invoke-TestBuild '0CB1'
+    $inCache = & $dupsInCache
+    Assert-That (($log -join "`n") -match 'Latitude 5550.* has not been built for 100 days \(the limit is 90\)') 'not built for 100 days: the log says the model no longer counts'
+    Assert-That (-not (Test-Path -LiteralPath (Join-Path $cacheDell 'AUD02')) -and $inCache.Count -eq 2) 'the DUP only that model used is removed from the cache'
+    Assert-That ($inCache -contains "SHAR1/$($shared.File)" -and $inCache -contains "CHP01/$($chipset.File)") 'the DUP both used and the built model''s own DUP stay'
+    Assert-That (-not (Test-Path -LiteralPath (& $listOf '0CB0'))) 'the expired list is removed'
+    $inModel = Join-Path (Get-DupFolder '0CB0') $audioNew.File
+    Assert-That ((Test-Path -LiteralPath $inModel) -and (Get-Sha $inModel) -eq (Get-Sha (Join-Path $global:TestSource $audioNew.File))) 'the file in the old model''s own folder is untouched'
+    $before = @{} + $global:TestFetched
+    $log = Invoke-TestBuild '0CB0'
+    Assert-That ($global:TestFetched[$audioNew.File] -eq $before[$audioNew.File] + 1 -and $global:TestFetched[$shared.File] -eq $before[$shared.File]) 'when the old model is built again, only the removed DUP is downloaded again'
+    Assert-That ((& $dupsInCache).Count -eq 3 -and (Test-Path -LiteralPath (& $listOf '0CB0'))) 'and the model counts again'
+    $global:TestRegistry = [pscustomobject]@{ RunningState = ''; SharedDriverCache = 1; SharedDriverCacheRetentionDays = 30 }
+    Set-ListAge '0CB0' 40
+    $null = Invoke-TestBuild '0CB1'
+    Assert-That ((& $dupsInCache).Count -eq 2 -and -not (Test-Path -LiteralPath (Join-Path $cacheDell 'AUD02'))) 'the setting 30 days: a model not built for 40 days no longer counts'
+    $global:TestRegistry = [pscustomobject]@{ RunningState = ''; SharedDriverCache = 1; SharedDriverCacheRetentionDays = 0 }
+    $null = Invoke-TestBuild '0CB0'
+    Set-ListAge '0CB0' 4000
+    $null = Invoke-TestBuild '0CB1'
+    Assert-That ((& $dupsInCache).Count -eq 3) 'the setting 0: a model counts however long ago it was built'
+    $global:TestRegistry = [pscustomobject]@{ RunningState = ''; SharedDriverCache = 1 }
 
     Write-Host 'Two processes at once do not damage the cache'
     $workerRoot = Join-Path $testRoot 'workers'
