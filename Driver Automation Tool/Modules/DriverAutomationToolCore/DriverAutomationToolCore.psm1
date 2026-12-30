@@ -2998,7 +2998,8 @@ function New-DATDriverManifest {
         [AllowEmptyString()][string]$PackageVersion = '',
         [object[]]$Components = @(),
         [AllowEmptyString()][string]$Source = '',
-        [AllowNull()][object]$CustomDrivers = $null
+        [AllowNull()][object]$CustomDrivers = $null,
+        [AllowNull()][object]$ExcludedDrivers = $null
     )
     try {
         if (-not (Test-Path -Path $TargetFolder -PathType Container)) { return $null }
@@ -3059,6 +3060,12 @@ function New-DATDriverManifest {
             $manifest['customDrivers'] = @($CustomDrivers.customDrivers)
             $manifest['removedForCustom'] = @($CustomDrivers.removedForCustom)
             $manifest['customDriverHash'] = "$($CustomDrivers.customDriverHash)"
+        }
+        # Exclude rules (Invoke-DATDriverExclusion): what was removed, and the hash of the rules
+        # and the custom drivers together. Only present when the model has such rules.
+        if ($null -ne $ExcludedDrivers) {
+            $manifest['excludedDrivers'] = @($ExcludedDrivers.excludedDrivers)
+            $manifest['customDriverHash'] = "$($ExcludedDrivers.customDriverHash)"
         }
 
         $manifestPath = Join-Path $TargetFolder 'DATDriverManifest.json'
@@ -3605,15 +3612,24 @@ function Get-DATCustomDriverHash {
         gives another hash; Reason, NotifyOnNewer and the OEM and model lists do not, as they do
         not change this model's package. Returns lowercase hex, or '' when there are no entries.
         Reads only.
+        ExcludeRules adds the model's exclude rules by what they match on (Class, Provider,
+        HardwareId, NamePattern), so a changed, added or removed rule gives another hash as
+        well; the name and the reason of a rule do not. Without rules the hash is what it is
+        without the parameter.
     #>
     [CmdletBinding()]
     [OutputType([string])]
     param (
-        [AllowNull()][AllowEmptyCollection()][object[]]$Entries
+        [AllowNull()][AllowEmptyCollection()][object[]]$Entries,
+        [AllowNull()][AllowEmptyCollection()][object[]]$ExcludeRules
     )
     $valid = @(@($Entries) | Where-Object { $null -ne $_ })
-    if ($valid.Count -eq 0) { return '' }
+    $rules = @(@($ExcludeRules) | Where-Object { $null -ne $_ })
+    if ($valid.Count -eq 0 -and $rules.Count -eq 0) { return '' }
     $blocks = New-Object System.Collections.Generic.List[string]
+    foreach ($rule in $rules) {
+        $blocks.Add(("exclude|class=$($rule.Class)|provider=$($rule.Provider)|hardwareid=$($rule.HardwareId)|name=$($rule.NamePattern)").ToLowerInvariant())
+    }
     foreach ($entry in $valid) {
         $lines = New-Object System.Collections.Generic.List[string]
         $folder = "$($entry.Path)"
@@ -4016,8 +4032,9 @@ function Get-DATModelCustomDriverHash {
     <#
     .SYNOPSIS
         The custom driver hash of an OEM and model as Settings\DriverOverrides.json and the
-        folders are now (Get-DATModelCustomDriver, Get-DATCustomDriverHash). '' without custom
-        drivers. Throws as Get-DATModelCustomDriver does, before anything is downloaded.
+        folders are now (Get-DATModelCustomDriver, Get-DATModelExcludeRule,
+        Get-DATCustomDriverHash). '' without custom drivers and exclude rules. Throws as
+        Get-DATModelCustomDriver does, before anything is downloaded.
     #>
     [CmdletBinding()]
     [OutputType([string])]
@@ -4026,8 +4043,9 @@ function Get-DATModelCustomDriverHash {
         [Parameter(Mandatory)][AllowEmptyString()][string]$Model
     )
     $entries = @(Get-DATModelCustomDriver -OEM $OEM -Model $Model)
-    if ($entries.Count -eq 0) { return '' }
-    return (Get-DATCustomDriverHash -Entries $entries)
+    $rules = @(Get-DATModelExcludeRule -OEM $OEM -Model $Model)
+    if ($entries.Count -eq 0 -and $rules.Count -eq 0) { return '' }
+    return (Get-DATCustomDriverHash -Entries $entries -ExcludeRules $rules)
 }
 
 function Invoke-DATCustomDriverInjection {
@@ -4144,6 +4162,302 @@ function Invoke-DATCustomDriverInjection {
 }
 #endregion Persistent custom drivers
 
+#region Exclude drivers (Settings\DriverOverrides.json)
+# Rules that keep a driver out of the package on every build (UI and headless), whatever its
+# version: the hardware is not in the fleet, or the driver is broken. Nothing here runs unless
+# Settings\DriverOverrides.json lists a rule for the model being built.
+
+function Get-DATDriverExcludeRule {
+    <#
+    .SYNOPSIS
+        Reads and validates the ExcludeDrivers list of a DriverOverrides.json file.
+    .DESCRIPTION
+        Returns one object per rule with Name, OEM, Models, Class, Provider, HardwareId,
+        NamePattern, Reason and BrokenVersion. A rule matches on what stays the same from one
+        version of a driver to the next: the class and provider of an INF file, the start of a
+        hardware ID (PCI\VEN_10DE) or a name pattern. It never matches on a version, so a newer
+        version stays out until the rule is removed. Reason is NoHardware (the devices are not
+        in these models) or Broken; BrokenVersion is the version that was broken, kept for the
+        notice when the sources have a newer one and not used for the match.
+        A missing or empty file, and a file without the list, yield no rules. A field the tool
+        does not know is ignored. A file that cannot be parsed, or a rule that is not valid,
+        throws with every problem listed, so a typing error never silently lets a driver back
+        into a build. Reads only.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$Path
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @() }
+    $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+    if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
+    try {
+        $json = $raw | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "DriverOverrides.json is not valid JSON ($Path): $($_.Exception.Message)"
+    }
+    if ($null -eq $json -or $null -eq $json.PSObject.Properties['ExcludeDrivers']) { return @() }
+
+    $problems = New-Object System.Collections.Generic.List[string]
+    $rules = New-Object System.Collections.Generic.List[object]
+    $seenNames = @{}
+    $index = 0
+    foreach ($item in @($json.ExcludeDrivers)) {
+        $index++
+        if ($null -eq $item) { continue }
+        $name = "$($item.Name)".Trim()
+        $label = if ($name) { "'$name'" } else { "#$index" }
+        if (-not $name) {
+            $problems.Add("exclude rule #$index has no Name")
+        } elseif ($seenNames.ContainsKey($name.ToLowerInvariant())) {
+            $problems.Add("exclude rule $label is listed more than once")
+        } else {
+            $seenNames[$name.ToLowerInvariant()] = $true
+        }
+        $lists = @{}
+        foreach ($field in 'OEM', 'Models') {
+            $values = @(@($item.$field) | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+            if ($values.Count -eq 0) { $problems.Add("exclude rule $label has no $field ('*' means all)") }
+            $lists[$field] = [string[]]$values
+        }
+        # What the rule matches on: one value each, and at least one of them
+        $match = @{}
+        $refused = $false
+        foreach ($field in 'Class', 'Provider', 'HardwareId', 'NamePattern') {
+            $value = ''
+            $property = $item.PSObject.Properties[$field]
+            if ($null -ne $property -and $null -ne $property.Value) {
+                if ($property.Value -is [string]) { $value = $property.Value.Trim() } else { $problems.Add("exclude rule $label has a $field that is not one text value"); $refused = $true }
+            }
+            if ($value -and -not $value.Trim('*', '?')) { $problems.Add("exclude rule $label has a $field that matches everything"); $value = ''; $refused = $true }
+            $match[$field] = $value
+        }
+        if (-not $refused -and @($match.Values | Where-Object { $_ }).Count -eq 0) {
+            $problems.Add("exclude rule $label has nothing to match on (Class, Provider, HardwareId or NamePattern)")
+        }
+        $reason = "$($item.Reason)".Trim()
+        $reason = @('NoHardware', 'Broken' | Where-Object { $_ -eq $reason }) -join ''
+        if (-not $reason) { $problems.Add("exclude rule $label has a Reason that is not NoHardware or Broken") }
+        $brokenVersion = "$($item.BrokenVersion)".Trim()
+        if ($brokenVersion -and $reason -eq 'NoHardware') {
+            $problems.Add("exclude rule $label has a BrokenVersion, which only goes with the Reason Broken")
+        } elseif ($brokenVersion -and $brokenVersion -notmatch '^\d+(\.\d+){1,3}$') {
+            $problems.Add("exclude rule $label has a BrokenVersion that is not a driver version such as 32.0.15.9999")
+        }
+        $rules.Add([pscustomobject]@{
+            Name          = $name
+            OEM           = $lists['OEM']
+            Models        = $lists['Models']
+            Class         = $match['Class']
+            Provider      = $match['Provider']
+            HardwareId    = $match['HardwareId']
+            NamePattern   = $match['NamePattern']
+            Reason        = $reason
+            BrokenVersion = $brokenVersion
+            Note          = "$($item.Note)".Trim()
+        })
+    }
+    if ($problems.Count -gt 0) {
+        throw "DriverOverrides.json is not valid ($Path): $($problems -join '; ')"
+    }
+    return $rules.ToArray()
+}
+
+function Get-DATInfProvider {
+    <#
+    .SYNOPSIS
+        The Provider of an INF file's [Version] section, with a %string% expanded from [Strings].
+        '' when the file has none or cannot be read.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param ([Parameter(Mandatory)][string]$Path)
+
+    $provider = ''
+    $strings = @{}
+    $section = ''
+    $lines = try { [IO.File]::ReadAllLines($Path) } catch { @() }
+    foreach ($raw in $lines) {
+        $line = $raw.Trim()
+        if ($line.Length -eq 0 -or $line[0] -eq ';') { continue }
+        if ($line[0] -eq '[') {
+            $close = $line.IndexOf(']')
+            $section = if ($close -gt 0) { $line.Substring(1, $close - 1).Trim().ToLowerInvariant() } else { '' }
+            continue
+        }
+        if ($section -ne 'version' -and $section -ne 'strings') { continue }
+        $eq = $line.IndexOf('=')
+        if ($eq -le 0) { continue }
+        $key = $line.Substring(0, $eq).Trim().Trim('"').ToLowerInvariant()
+        $value = $line.Substring($eq + 1).Trim()
+        # A value in quotes ends at the closing quote, any other at a comment
+        if ($value.Length -gt 0 -and $value[0] -eq '"') {
+            $end = $value.IndexOf('"', 1)
+            $value = if ($end -gt 0) { $value.Substring(1, $end - 1) } else { $value.Substring(1) }
+        } else {
+            $semi = $value.IndexOf(';')
+            if ($semi -ge 0) { $value = $value.Substring(0, $semi).Trim() }
+        }
+        if ($section -eq 'version') {
+            if ($key -eq 'provider' -and -not $provider) { $provider = $value }
+        } elseif (-not $strings.ContainsKey($key)) {
+            $strings[$key] = $value
+        }
+    }
+    if ($provider.Length -gt 2 -and $provider[0] -eq '%' -and $provider[$provider.Length - 1] -eq '%') {
+        $token = $provider.Substring(1, $provider.Length - 2).ToLowerInvariant()
+        if ($strings.ContainsKey($token)) { $provider = $strings[$token] }
+    }
+    return $provider
+}
+
+function Test-DATDriverExcludeMatch {
+    <#
+    .SYNOPSIS
+        True when an exclude rule matches a source INF file.
+    .DESCRIPTION
+        Every field the rule has must match the same INF file, without regard to case: Class and
+        Provider against the [Version] section and NamePattern against the file name or its path
+        inside the driver folder, all three with the wildcards * and ?; HardwareId against the
+        start of one of the x64 hardware IDs, or anywhere in one with a wildcard. A version is
+        never compared. Works on the values handed in; reads nothing.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [Parameter(Mandatory)][object]$Rule,
+        [Parameter(Mandatory)][object]$Inf,
+        [AllowEmptyString()][string]$RelativePath = ''
+    )
+    if (-not ("$($Rule.Class)" -or "$($Rule.Provider)" -or "$($Rule.HardwareId)" -or "$($Rule.NamePattern)")) { return $false }
+    if ("$($Rule.Class)" -and "$($Inf.Class)" -notlike "$($Rule.Class)") { return $false }
+    if ("$($Rule.Provider)" -and "$($Inf.Provider)" -notlike "$($Rule.Provider)") { return $false }
+    if ("$($Rule.HardwareId)") {
+        $wanted = "$($Rule.HardwareId)"
+        if ($wanted.IndexOfAny([char[]]'*?') -lt 0) { $wanted = [System.Management.Automation.WildcardPattern]::Escape($wanted) + '*' }
+        if (@($Inf.HardwareIds | Where-Object { $_ -like $wanted }).Count -eq 0) { return $false }
+    }
+    if ("$($Rule.NamePattern)") {
+        $pattern = "$($Rule.NamePattern)" -replace '\\', '/'
+        if ("$($Inf.Inf)" -notlike $pattern -and ($RelativePath -replace '\\', '/') -notlike $pattern) { return $false }
+    }
+    return $true
+}
+
+function Get-DATModelExcludeRule {
+    <#
+    .SYNOPSIS
+        The exclude rules for an OEM and model, read from Settings\DriverOverrides.json.
+    .DESCRIPTION
+        Without the file, or without a rule for the model, nothing is returned and the build is
+        as it always was. A file that is not valid stops the model with an error, as it does for
+        the custom drivers (Get-DATModelCustomDriver): a driver that was to stay out is never
+        let in silently.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$OEM,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Model
+    )
+    $overridesPath = Get-DATDriverOverridesPath
+    if (-not (Test-Path -LiteralPath $overridesPath -PathType Leaf)) { return }
+    try {
+        return @(Select-DATCustomDriverEntry -Entries @(Get-DATDriverExcludeRule -Path $overridesPath) -OEM $OEM -Model $Model)
+    } catch {
+        $problem = "$($_.Exception.Message)"
+        Write-DATLogEntry -Value "[Error] - $problem" -Severity 3 -UpdateUI
+        Set-DATRegistryValue -Name "RunningState" -Value "Error" -Type String
+        Set-DATRegistryValue -Name "RunningMessage" -Value "$problem" -Type String
+        throw $problem
+    }
+}
+
+function Invoke-DATDriverExclusion {
+    <#
+    .SYNOPSIS
+        Removes the source components a model's exclude rules match from the extracted driver
+        folder.
+    .DESCRIPTION
+        A driver is often several INF files (graphics, audio over HDMI, extensions), so a match
+        on one INF file (Test-DATDriverExcludeMatch) removes the whole component it belongs to
+        (Get-DATSourceComponentPath): in a Latest Drivers build the extracted Dell DUP, HP
+        SoftPaq or Lenovo package, in a driver pack the folder the INF file is in. Everything is
+        worked out before anything is removed, and the CustomDrivers folder is never touched: a
+        custom driver for the same device stays, and with a rule it is the only one. Returns
+        what was done for DATDriverManifest.json (excludedDrivers) and the hash of the model's
+        custom drivers (CustomEntries) and rules (customDriverHash).
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$DriverFolder,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$OEM,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Model,
+        [Parameter(Mandatory)][object[]]$Rules,
+        [AllowNull()][AllowEmptyCollection()][object[]]$CustomEntries,
+        [switch]$ComponentLayout
+    )
+    $driverRoot = (Get-Item -LiteralPath $DriverFolder).FullName.TrimEnd('\', '/')
+    $customRoot = Join-Path $driverRoot 'CustomDrivers'
+    $separator = [System.IO.Path]::DirectorySeparatorChar
+    $excluded = New-Object System.Collections.Generic.List[object]
+    Set-DATRegistryValue -Name "RunningMessage" -Value "Applying exclude rules for $OEM $Model..." -Type String
+
+    $sourceInfs = @(Get-DATFolderInfHardwareId -Folder $driverRoot -ExcludeFolder $customRoot)
+    $needProvider = @($Rules | Where-Object { $_.Provider }).Count -gt 0
+    foreach ($inf in $sourceInfs) {
+        $provider = if ($needProvider) { Get-DATInfProvider -Path $inf.Path } else { '' }
+        $inf | Add-Member -NotePropertyName Provider -NotePropertyValue $provider -Force
+        $inf | Add-Member -NotePropertyName RelativePath -NotePropertyValue $inf.Path.Substring($driverRoot.Length).TrimStart('\', '/') -Force
+    }
+
+    $listed = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($rule in $Rules) {
+        # The components with a matching INF, outermost first: one inside another goes with it
+        $matched = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($inf in $sourceInfs) {
+            if (Test-DATDriverExcludeMatch -Rule $rule -Inf $inf -RelativePath $inf.RelativePath) {
+                [void]$matched.Add((Get-DATSourceComponentPath -InfPath $inf.Path -SourceRoot $driverRoot -ComponentLayout:$ComponentLayout))
+            }
+        }
+        if ($matched.Count -eq 0) {
+            Write-DATLogEntry -Value "[$OEM] Exclude rule '$($rule.Name)': no driver from the sources matches -- nothing removed" -Severity 1
+            continue
+        }
+        $components = New-Object System.Collections.Generic.List[string]
+        foreach ($path in @($matched | Sort-Object { $_.Length }, { $_ })) {
+            $inside = $false
+            foreach ($kept in $components) { if ($path.StartsWith($kept + $separator, [System.StringComparison]::OrdinalIgnoreCase)) { $inside = $true; break } }
+            if (-not $inside) { $components.Add($path) }
+        }
+        foreach ($component in $components) {
+            # A component an earlier rule already removes is listed once
+            if (-not $listed.Add($component)) { continue }
+            $infs = @($sourceInfs | Where-Object { $_.Path -eq $component -or $_.Path.StartsWith($component + $separator, [System.StringComparison]::OrdinalIgnoreCase) })
+            $excluded.Add([ordered]@{
+                rule          = $rule.Name
+                reason        = $rule.Reason
+                brokenVersion = $rule.BrokenVersion
+                component     = ($component.Substring($driverRoot.Length).TrimStart('\', '/') -replace '\\', '/')
+                infs          = @($infs | ForEach-Object { [ordered]@{ inf = $_.Inf; class = $_.Class; version = $_.Version; date = $_.Date } })
+                fullPath      = $component
+            })
+        }
+    }
+    foreach ($item in $excluded) {
+        $target = $item['fullPath']
+        $item.Remove('fullPath')
+        if (-not (Test-Path -LiteralPath $target)) { continue }
+        Write-DATLogEntry -Value "[$OEM] Exclude rule '$($item['rule'])' ($($item['reason'])) matches the source component $($item['component']) ($(@($item['infs']).Count) .inf file(s)) -- removing it" -Severity 1
+        Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop
+    }
+
+    return [pscustomobject]@{
+        excludedDrivers  = $excluded.ToArray()
+        customDriverHash = (Get-DATCustomDriverHash -Entries $CustomEntries -ExcludeRules $Rules)
+    }
+}
+#endregion Exclude drivers
+
 function Invoke-DATDriverFilePackaging {
     param (
         [string]$FilePath,
@@ -4171,6 +4485,10 @@ function Invoke-DATDriverFilePackaging {
     # broken folder stops this model. Without the file the list is empty and nothing changes.
     $persistentCustomDrivers = @()
     if (-not $global:DATDriverPackExplorerRun) { $persistentCustomDrivers = @(Get-DATModelCustomDriver -OEM $OEM -Model $Model) }
+    # Exclude rules of this model, from the same file and read as early: a rule that is not valid
+    # stops this model. Without a rule the list is empty and nothing changes.
+    $excludeRules = @()
+    if (-not $global:DATDriverPackExplorerRun) { $excludeRules = @(Get-DATModelExcludeRule -OEM $OEM -Model $Model) }
 
     # Pause point (Build Progress window) before extraction, the step that needs the most temp
     # space -- a low-disk pause set during the download takes effect here, not after the model
@@ -4593,6 +4911,14 @@ function Invoke-DATDriverFilePackaging {
         Write-DATLogEntry -Value "[$OEM] Custom drivers injected: $customFileCount files ($customInfCount .inf files)" -Severity 1
     }
 
+    # Exclude rules: the source components they match are removed, whatever their version, before
+    # the persistent custom drivers are added. The CustomDrivers folder is left as it is.
+    $excludeResult = $null
+    if ($excludeRules.Count -gt 0) {
+        $excludeResult = Invoke-DATDriverExclusion -DriverFolder $DriverFolder -OEM $OEM -Model $Model `
+            -Rules $excludeRules -CustomEntries $persistentCustomDrivers -ComponentLayout:(@($Components).Count -gt 0)
+    }
+
     # Persistent custom drivers: added after the drivers of this run, replacing what the sources
     # have for the same hardware IDs when the entry says so. A Latest Drivers build hands over its
     # component list and stages each component in a folder of its own.
@@ -4618,7 +4944,8 @@ function Invoke-DATDriverFilePackaging {
     # Embed a machine-readable manifest of the package contents (components + INF drivers) so it is
     # captured into the WIM / expanded package and can be read back externally without the tool.
     $null = New-DATDriverManifest -TargetFolder $DriverFolder -OEM $OEM -Model $Model -OS $OS `
-        -PackageVersion $PackageVersion -Components $Components -CustomDrivers $persistentCustomResult
+        -PackageVersion $PackageVersion -Components $Components -CustomDrivers $persistentCustomResult `
+        -ExcludedDrivers $excludeResult
 
     # Submit the deterministic contents manifest to the telemetry API. This runs for every driver
     # package regardless of source (SCCM driver pack or individual driver pack) and platform, and
@@ -15737,11 +16064,11 @@ function Invoke-DATDellLatestDriverPackage {
     $manifestKeyEarly = Get-DATDellLatestManifestKey -Model $Model -OSVersion $WindowsVersion -Build $WindowsBuild -Architecture $Architecture
     $entryEarly = (Get-DATDellLatestManifest)[$manifestKeyEarly]
     $cadence = Get-DATLatestDriverCadence
-    # Persistent custom drivers (Settings\DriverOverrides.json): a changed, added or removed entry
-    # or folder builds a new package, whatever the cadence and the DUP set say. '' without any.
+    # Persistent custom drivers and exclude rules (Settings\DriverOverrides.json): a changed, added or removed entry,
+    # folder or rule builds a new package, whatever the cadence and the DUP set say. '' without any.
     $customDriverHash = Get-DATModelCustomDriverHash -OEM $OEM -Model $Model
     $customDriversChanged = Test-DATCustomDriverHashChanged -Entry $entryEarly -CurrentHash $customDriverHash
-    if ($customDriversChanged) { Write-DATLogEntry -Value "[Dell] Custom drivers for $Model changed since the last build -- rebuilding" -Severity 1 }
+    if ($customDriversChanged) { Write-DATLogEntry -Value "[Dell] Custom drivers or exclude rules for $Model changed since the last build -- rebuilding" -Severity 1 }
     if (-not $ForceRebuild -and $cadence -ne 'Off' -and $null -ne $entryEarly -and -not $customDriversChanged -and
         -not (Test-DATLatestCadenceElapsed -LastActivity $entryEarly.lastChecked -Cadence $cadence)) {
         $present = Test-DATLatestPackagePresent -Entry $entryEarly -OEM $OEM -Model $Model -WindowsVersion $WindowsVersion `
@@ -16331,11 +16658,11 @@ function Invoke-DATLenovoLatestDriverPackage {
     $manifest = Get-DATLenovoLatestManifest
     $entry = $manifest[$manifestKey]
     $cadence = Get-DATLatestDriverCadence
-    # Persistent custom drivers (Settings\DriverOverrides.json): a changed, added or removed entry
-    # or folder builds a new package, whatever the cadence and the package set say. '' without any.
+    # Persistent custom drivers and exclude rules (Settings\DriverOverrides.json): a changed, added or removed entry,
+    # folder or rule builds a new package, whatever the cadence and the package set say. '' without any.
     $customDriverHash = Get-DATModelCustomDriverHash -OEM $OEM -Model $Model
     $customDriversChanged = Test-DATCustomDriverHashChanged -Entry $entry -CurrentHash $customDriverHash
-    if ($customDriversChanged) { Write-DATLogEntry -Value "[Lenovo] Custom drivers for $Model changed since the last build -- rebuilding" -Severity 1 }
+    if ($customDriversChanged) { Write-DATLogEntry -Value "[Lenovo] Custom drivers or exclude rules for $Model changed since the last build -- rebuilding" -Severity 1 }
     if (-not $ForceRebuild -and $cadence -ne 'Off' -and $null -ne $entry -and -not $customDriversChanged -and
         -not (Test-DATLatestCadenceElapsed -LastActivity $entry.lastChecked -Cadence $cadence)) {
         $present = Test-DATLatestPackagePresent -Entry $entry -OEM $OEM -Model $Model -WindowsVersion $WindowsVersion `
@@ -17164,11 +17491,11 @@ function Invoke-DATOEMDownloadModule {
             $spCadenceKey = Get-DATHPSoftPaqManifestKey -Model $Model -OSVersion $WindowsVersion -Build $WindowsBuild -Architecture $Architecture
             $spCadenceEntry = (Get-DATHPSoftPaqManifest)[$spCadenceKey]
             $hpCadence = Get-DATLatestDriverCadence
-            # Persistent custom drivers (Settings\DriverOverrides.json): a changed, added or removed entry
-            # or folder builds a new package, whatever the cadence and the SoftPaq list say. '' without any.
+            # Persistent custom drivers and exclude rules (Settings\DriverOverrides.json): a changed, added or removed entry,
+            # folder or rule builds a new package, whatever the cadence and the SoftPaq list say. '' without any.
             $customDriverHash = Get-DATModelCustomDriverHash -OEM $OEM -Model $Model
             $customDriversChanged = Test-DATCustomDriverHashChanged -Entry $spCadenceEntry -CurrentHash $customDriverHash
-            if ($customDriversChanged) { Write-DATLogEntry -Value "[HP] Custom drivers for $Model changed since the last build -- rebuilding" -Severity 1 }
+            if ($customDriversChanged) { Write-DATLogEntry -Value "[HP] Custom drivers or exclude rules for $Model changed since the last build -- rebuilding" -Severity 1 }
             if (-not $ForceRebuild -and $hpCadence -ne 'Off' -and $null -ne $spCadenceEntry -and -not $customDriversChanged -and
                 -not (Test-DATLatestCadenceElapsed -LastActivity $spCadenceEntry.lastChecked -Cadence $hpCadence)) {
                 $present = Test-DATLatestPackagePresent -Entry $spCadenceEntry -OEM 'HP' -Model $Model -WindowsVersion $WindowsVersion `
