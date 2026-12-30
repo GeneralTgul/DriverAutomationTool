@@ -1,8 +1,9 @@
 <#
     Tests for the functions behind Exclude Drivers (the ExcludeDrivers list of
     Settings\DriverOverrides.json): reading and validating the rules, choosing the rules of an OEM
-    and model, the provider of an INF file, what a rule matches, and the rules in the hash that
-    decides whether a Latest Drivers package is built again.
+    and model, the provider of an INF file, what a rule matches, the rules in the hash that
+    decides whether a Latest Drivers package is built again, and the downloads a Latest Drivers
+    build can leave out before it fetches them.
     Plain PowerShell, no Pester needed. Runs in Windows PowerShell 5.1 and PowerShell 7:
         powershell -NoProfile -File .\Tests\ExcludeDrivers.Tests.ps1
     Nothing is downloaded and no real driver is used: the INF files are a few made-up lines.
@@ -11,7 +12,8 @@ $ErrorActionPreference = 'Stop'
 $psm1 = Join-Path (Join-Path (Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'Driver Automation Tool') 'Modules') 'DriverAutomationToolCore') 'DriverAutomationToolCore.psm1'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $psm1), [ref]$null, [ref]$null)
 $wanted = @('Get-DATDriverOverrides', 'Select-DATCustomDriverEntry', 'Get-DATInfHardwareId', 'Get-DATFolderInfHardwareId', 'Get-DATCustomDriverHash',
-    'Test-DATCustomDriverHashChanged', 'Get-DATDriverExcludeRule', 'Get-DATInfProvider', 'Test-DATDriverExcludeMatch')
+    'Test-DATCustomDriverHashChanged', 'Get-DATDriverExcludeRule', 'Get-DATInfProvider', 'Test-DATDriverExcludeMatch',
+    'Get-DATLatestStagingName', 'Select-DATExcludedDownload')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
     if ($wanted -contains $f.Name) { . ([scriptblock]::Create($f.Extent.Text)) }
 }
@@ -192,6 +194,36 @@ $built = [pscustomobject]@{ fingerprint = 'abc'; customDriverHash = $hashA }
 Assert-That (-not (Test-DATCustomDriverHashChanged -Entry $built -CurrentHash $hashA)) 'the rules as at the last build: no new build'
 Assert-That ((Test-DATCustomDriverHashChanged -Entry $built -CurrentHash $hashAB) -and (Test-DATCustomDriverHashChanged -Entry $built -CurrentHash '')) 'a rule added, or the last rule removed: a new build'
 Assert-That (Test-DATCustomDriverHashChanged -Entry ([pscustomobject]@{ fingerprint = 'abc' }) -CurrentHash $hashA) 'a first rule for a model built before: a new build'
+
+Write-Host 'The downloads left out before they are fetched'
+$nvidiaFile = 'NVIDIA-RTX-Graphics-Driver_F1K2T_WIN64_32.0.15.9999_A05.EXE'
+$nvidiaNewFile = 'NVIDIA-RTX-Graphics-Driver_G7H8J_WIN64_33.0.1.1_A06.EXE'
+$intelFile = 'Intel-Graphics-Driver_9XW3M_WIN64_32.0.101.1_A01.EXE'
+$files = @($nvidiaFile, $intelFile)
+$nameRule = [pscustomobject]@{ Name = 'NVIDIA by name'; Class = ''; Provider = ''; HardwareId = ''; NamePattern = 'NVIDIA-*'; Reason = 'Broken'; BrokenVersion = '32.0.15.9999' }
+$skips = @(Select-DATExcludedDownload -Rules @($nameRule) -FileNames $files)
+Assert-That ($skips.Count -eq 1 -and $skips[0].FileName -eq $nvidiaFile) 'a rule on the name alone, ending in *, that matches the staging folder: that download is left out, the other is not'
+$item = $skips[0].Item
+Assert-That ($item['rule'] -eq 'NVIDIA by name' -and $item['reason'] -eq 'Broken' -and $item['brokenVersion'] -eq '32.0.15.9999' -and $item['component'] -eq (Get-DATLatestStagingName -FileName $nvidiaFile)) 'its entry for the manifest names the rule and the staging folder'
+Assert-That ($item['downloaded'] -eq $false -and @($item['infs']).Count -eq 0 -and $item['newerVersion'] -eq '') 'and says that it was not downloaded: no INF files are known'
+Assert-That ((@($item.Keys) -join ',') -eq 'rule,reason,brokenVersion,component,infs,newerVersion,downloaded') 'with the fields of a component removed after extraction'
+foreach ($uncertain in @(
+        @{ What = 'a name pattern that does not end in *'; Rule = @{ NamePattern = '*nvdm.inf' } }
+        @{ What = 'a name pattern for something inside the folder'; Rule = @{ NamePattern = '*/Display.Driver/*' } }
+        @{ What = 'a name pattern with a class beside it'; Rule = @{ NamePattern = 'NVIDIA-*'; Class = 'Display' } }
+        @{ What = 'a rule on class and provider'; Rule = @{ Class = 'Display'; Provider = 'NVIDIA*' } }
+        @{ What = 'a rule on a hardware ID'; Rule = @{ HardwareId = 'PCI\VEN_10DE' } }
+    )) {
+    $rule = [pscustomobject]@{ Name = 'r'; Class = "$($uncertain.Rule.Class)"; Provider = "$($uncertain.Rule.Provider)"; HardwareId = "$($uncertain.Rule.HardwareId)"; NamePattern = "$($uncertain.Rule.NamePattern)"; Reason = 'NoHardware'; BrokenVersion = '' }
+    Assert-That (@(Select-DATExcludedDownload -Rules @($rule) -FileNames $files).Count -eq 0) "$($uncertain.What) cannot be decided before the extraction: everything is downloaded"
+}
+$idRule = [pscustomobject]@{ Name = 'NVIDIA by ID'; Class = ''; Provider = ''; HardwareId = 'PCI\VEN_10DE'; NamePattern = ''; Reason = 'Broken'; BrokenVersion = '32.0.15.1' }
+$lastBuild = '[ { "rule": "NVIDIA by ID", "reason": "Broken", "brokenVersion": "32.0.15.1", "component": "' + (Get-DATLatestStagingName -FileName $nvidiaFile) + '", "infs": [ { "inf": "nvdm.inf", "class": "Display", "version": "32.0.15.9999", "date": "01/02/2026" } ], "newerVersion": "32.0.15.9999", "downloaded": true } ]' | ConvertFrom-Json
+$skips = @(Select-DATExcludedDownload -Rules @($idRule) -RememberedItems @($lastBuild) -FileNames $files)
+Assert-That ($skips.Count -eq 1 -and $skips[0].FileName -eq $nvidiaFile) 'a download the last build removed is left out, whatever the rule matches on'
+Assert-That ($skips[0].Item['downloaded'] -eq $false -and @($skips[0].Item['infs'])[0]['inf'] -eq 'nvdm.inf' -and @($skips[0].Item['infs'])[0]['version'] -eq '32.0.15.9999' -and $skips[0].Item['newerVersion'] -eq '32.0.15.9999') 'with the INF files, versions and notice the last build found'
+Assert-That (@(Select-DATExcludedDownload -Rules @($idRule) -RememberedItems @($lastBuild) -FileNames @($nvidiaNewFile, $intelFile)).Count -eq 0) 'a new release of that driver is another file: downloaded, extracted and matched again'
+Assert-That (@(Select-DATExcludedDownload -Rules @($idRule) -RememberedItems @() -FileNames $files).Count -eq 0 -and @(Select-DATExcludedDownload -Rules @($idRule) -RememberedItems $null -FileNames $null).Count -eq 0) 'nothing remembered: nothing left out'
 
 Remove-Item -LiteralPath $root -Recurse -Force
 Write-Host ''

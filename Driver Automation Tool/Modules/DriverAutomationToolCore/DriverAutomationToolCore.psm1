@@ -4372,6 +4372,90 @@ function Get-DATModelExcludeRule {
     }
 }
 
+function Select-DATExcludedDownload {
+    <#
+    .SYNOPSIS
+        The downloads of a Latest Drivers build that an exclude rule is certain to match, so they
+        need not be fetched at all.
+    .DESCRIPTION
+        A rule matches on the INF files, which are only there once a download is extracted. Two
+        cases are certain before that. A rule with nothing but a NamePattern that ends in * and
+        matches the staging folder of the download (Get-DATLatestStagingName) matches every INF
+        file under that folder. And a download whose staging folder the last build removed
+        (RememberedItems, the excludedDrivers of the Latest Drivers manifest entry, handed in only
+        when the rules and custom drivers are what they were then) is the same file under the
+        same rules. Anything else is downloaded, extracted and removed in the packaging step.
+        Returns one object per download to leave out: FileName, and Item for
+        DATDriverManifest.json (as Invoke-DATDriverExclusion lists it, with downloaded = false).
+        Works on the values handed in; reads nothing.
+    #>
+    [CmdletBinding()]
+    param (
+        [AllowNull()][AllowEmptyCollection()][object[]]$Rules,
+        [AllowNull()][AllowEmptyCollection()][object[]]$RememberedItems,
+        [AllowNull()][AllowEmptyCollection()][string[]]$FileNames
+    )
+    $remembered = @{}
+    foreach ($item in @($RememberedItems)) {
+        if ($null -ne $item -and "$($item.component)") { $remembered["$($item.component)".ToLowerInvariant()] = $item }
+    }
+    $byName = @(@($Rules) | Where-Object { $null -ne $_ -and "$($_.NamePattern)".EndsWith('*') -and -not ("$($_.Class)" -or "$($_.Provider)" -or "$($_.HardwareId)") })
+    foreach ($file in @($FileNames)) {
+        if ([string]::IsNullOrEmpty($file)) { continue }
+        $stage = Get-DATLatestStagingName -FileName $file
+        $found = $null
+        $last = $remembered[$stage.ToLowerInvariant()]
+        if ($null -ne $last) {
+            $found = [ordered]@{
+                rule          = "$($last.rule)"
+                reason        = "$($last.reason)"
+                brokenVersion = "$($last.brokenVersion)"
+                component     = $stage
+                infs          = @($last.infs | Where-Object { $null -ne $_ } | ForEach-Object { [ordered]@{ inf = "$($_.inf)"; class = "$($_.class)"; version = "$($_.version)"; date = "$($_.date)" } })
+                newerVersion  = "$($last.newerVersion)"
+                downloaded    = $false
+            }
+        } else {
+            foreach ($rule in $byName) {
+                if ("$stage/" -like ("$($rule.NamePattern)" -replace '\\', '/')) {
+                    $found = [ordered]@{ rule = $rule.Name; reason = $rule.Reason; brokenVersion = $rule.BrokenVersion; component = $stage; infs = @(); newerVersion = ''; downloaded = $false }
+                    break
+                }
+            }
+        }
+        if ($null -ne $found) { [pscustomobject]@{ FileName = $file; Item = $found } }
+    }
+}
+
+function Get-DATExcludedDownload {
+    <#
+    .SYNOPSIS
+        The downloads a Latest Drivers build of an OEM and model leaves out for its exclude rules
+        (Select-DATExcludedDownload), each written to the log. Nothing without rules.
+    .DESCRIPTION
+        Entry is the model's Latest Drivers manifest entry from the last build and CurrentHash the
+        hash of the model's custom drivers and rules now (Get-DATModelCustomDriverHash): what the
+        last build removed is only trusted when the two hashes are the same.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$OEM,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Model,
+        [AllowNull()][object]$Entry,
+        [AllowNull()][AllowEmptyString()][string]$CurrentHash,
+        [AllowNull()][AllowEmptyCollection()][string[]]$FileNames
+    )
+    $rules = @(Get-DATModelExcludeRule -OEM $OEM -Model $Model)
+    if ($rules.Count -eq 0) { return }
+    $rememberedItems = @()
+    if ($null -ne $Entry -and "$CurrentHash" -and "$($Entry.customDriverHash)" -eq "$CurrentHash") { $rememberedItems = @($Entry.excludedDrivers) }
+    foreach ($skip in @(Select-DATExcludedDownload -Rules $rules -RememberedItems $rememberedItems -FileNames $FileNames)) {
+        $why = if (@($skip.Item['infs']).Count -gt 0) { 'removed it from the last build, and nothing has changed since' } else { 'matches its name' }
+        Write-DATLogEntry -Value "[$OEM] Exclude rule '$($skip.Item['rule'])' ($($skip.Item['reason'])) $why -- not downloading $($skip.FileName)" -Severity 1
+        $skip
+    }
+}
+
 function Invoke-DATDriverExclusion {
     <#
     .SYNOPSIS
@@ -4386,6 +4470,12 @@ function Invoke-DATDriverExclusion {
         custom driver for the same device stays, and with a rule it is the only one. Returns
         what was done for DATDriverManifest.json (excludedDrivers) and the hash of the model's
         custom drivers (CustomEntries) and rules (customDriverHash).
+        A rule with the Reason Broken and a BrokenVersion gets a notice when an INF file it
+        matched has a higher version: a warning in the log and newerVersion in the manifest, so
+        the new version can be tested and the rule removed. The driver stays out all the same.
+        NotDownloaded are the components a Latest Drivers build left out before the download
+        (Get-DATExcludedDownload); they are listed with the others. The list is also left in
+        $global:DATExcludedDriversResult for that build to keep with its manifest entry.
     #>
     [CmdletBinding()]
     param (
@@ -4394,12 +4484,14 @@ function Invoke-DATDriverExclusion {
         [Parameter(Mandatory)][AllowEmptyString()][string]$Model,
         [Parameter(Mandatory)][object[]]$Rules,
         [AllowNull()][AllowEmptyCollection()][object[]]$CustomEntries,
+        [AllowNull()][AllowEmptyCollection()][object[]]$NotDownloaded,
         [switch]$ComponentLayout
     )
     $driverRoot = (Get-Item -LiteralPath $DriverFolder).FullName.TrimEnd('\', '/')
     $customRoot = Join-Path $driverRoot 'CustomDrivers'
     $separator = [System.IO.Path]::DirectorySeparatorChar
     $excluded = New-Object System.Collections.Generic.List[object]
+    foreach ($item in @($NotDownloaded)) { if ($null -ne $item) { $excluded.Add($item) } }
     Set-DATRegistryValue -Name "RunningMessage" -Value "Applying exclude rules for $OEM $Model..." -Type String
 
     $sourceInfs = @(Get-DATFolderInfHardwareId -Folder $driverRoot -ExcludeFolder $customRoot)
@@ -4420,7 +4512,9 @@ function Invoke-DATDriverExclusion {
             }
         }
         if ($matched.Count -eq 0) {
-            Write-DATLogEntry -Value "[$OEM] Exclude rule '$($rule.Name)': no driver from the sources matches -- nothing removed" -Severity 1
+            if (@($NotDownloaded | Where-Object { $null -ne $_ -and $_['rule'] -eq $rule.Name }).Count -eq 0) {
+                Write-DATLogEntry -Value "[$OEM] Exclude rule '$($rule.Name)': no driver from the sources matches -- nothing removed" -Severity 1
+            }
             continue
         }
         $components = New-Object System.Collections.Generic.List[string]
@@ -4433,23 +4527,41 @@ function Invoke-DATDriverExclusion {
             # A component an earlier rule already removes is listed once
             if (-not $listed.Add($component)) { continue }
             $infs = @($sourceInfs | Where-Object { $_.Path -eq $component -or $_.Path.StartsWith($component + $separator, [System.StringComparison]::OrdinalIgnoreCase) })
+            # The highest version among the INF files the rule matched here that is above the broken one
+            $newer = $null
+            $broken = $null
+            if ($rule.Reason -eq 'Broken' -and [version]::TryParse("$($rule.BrokenVersion)", [ref]$broken)) {
+                foreach ($inf in $infs) {
+                    $found = $null
+                    if (-not [version]::TryParse("$($inf.Version)", [ref]$found) -or $found -le $broken) { continue }
+                    if (-not (Test-DATDriverExcludeMatch -Rule $rule -Inf $inf -RelativePath $inf.RelativePath)) { continue }
+                    if ($null -eq $newer -or $found -gt $newer) { $newer = $found }
+                }
+            }
             $excluded.Add([ordered]@{
                 rule          = $rule.Name
                 reason        = $rule.Reason
                 brokenVersion = $rule.BrokenVersion
                 component     = ($component.Substring($driverRoot.Length).TrimStart('\', '/') -replace '\\', '/')
                 infs          = @($infs | ForEach-Object { [ordered]@{ inf = $_.Inf; class = $_.Class; version = $_.Version; date = $_.Date } })
+                newerVersion  = "$newer"
+                downloaded    = $true
                 fullPath      = $component
             })
         }
     }
     foreach ($item in $excluded) {
+        if ("$($item['newerVersion'])") {
+            Write-DATLogEntry -Value "[$OEM] [Warning] - Exclude rule '$($item['rule'])' keeps $($item['component']) out because version $($item['brokenVersion']) is broken, and the sources now have version $($item['newerVersion']) -- test it, and remove the rule if it works" -Severity 2
+        }
+        if (-not $item.Contains('fullPath')) { continue }
         $target = $item['fullPath']
         $item.Remove('fullPath')
         if (-not (Test-Path -LiteralPath $target)) { continue }
         Write-DATLogEntry -Value "[$OEM] Exclude rule '$($item['rule'])' ($($item['reason'])) matches the source component $($item['component']) ($(@($item['infs']).Count) .inf file(s)) -- removing it" -Severity 1
         Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop
     }
+    $global:DATExcludedDriversResult = $excluded.ToArray()
 
     return [pscustomobject]@{
         excludedDrivers  = $excluded.ToArray()
@@ -4471,7 +4583,8 @@ function Invoke-DATDriverFilePackaging {
         [string]$CustomDriverPath,
         [string]$DownloadOnlyExtractDestination,
         [AllowEmptyString()][string]$PackageVersion = '',
-        [object[]]$Components = @()
+        [object[]]$Components = @(),
+        [object[]]$ExcludedDownloads = @()
     )
 
     # Filesystem-safe folder segments -- catalog model names may contain path separators or
@@ -4916,7 +5029,8 @@ function Invoke-DATDriverFilePackaging {
     $excludeResult = $null
     if ($excludeRules.Count -gt 0) {
         $excludeResult = Invoke-DATDriverExclusion -DriverFolder $DriverFolder -OEM $OEM -Model $Model `
-            -Rules $excludeRules -CustomEntries $persistentCustomDrivers -ComponentLayout:(@($Components).Count -gt 0)
+            -Rules $excludeRules -CustomEntries $persistentCustomDrivers -NotDownloaded $ExcludedDownloads `
+            -ComponentLayout:(@($Components).Count -gt 0)
     }
 
     # Persistent custom drivers: added after the drivers of this run, replacing what the sources
@@ -16320,6 +16434,21 @@ function Invoke-DATDellLatestDriverPackage {
 
     $buildVersion = if ($listUnchanged) { "$($entry.version)" } else { (Get-Date -Format 'ddMMyyyy') }
 
+    # Exclude rules (Settings\DriverOverrides.json): a DUP that a rule is certain to match is not
+    # downloaded. It is a settled outcome, so it still counts towards the fingerprint below.
+    $excludedIdentifiers = @()
+    $excludedDownloads = @()
+    $global:DATExcludedDriversResult = @()
+    if (-not $global:DATDriverPackExplorerRun) {
+        $excludedDownloads = @(Get-DATExcludedDownload -OEM $OEM -Model $Model -Entry $entry -CurrentHash $customDriverHash -FileNames @($selected | ForEach-Object { $_.FileName }))
+    }
+    if ($excludedDownloads.Count -gt 0) {
+        $excludedFiles = @($excludedDownloads | ForEach-Object { $_.FileName })
+        $excludedIdentifiers = @($selected | Where-Object { $excludedFiles -contains $_.FileName } | ForEach-Object { if ($_.Identifier) { $_.Identifier } else { $_.FileName } })
+        $selected = @($selected | Where-Object { $excludedFiles -notcontains $_.FileName })
+        $global:DATExcludedDriversResult = @($excludedDownloads | ForEach-Object { $_.Item })
+    }
+
     # -- 5. Download, verify and extract each selected DUP --
     $total = $selected.Count
     # Report the extra individual driver downloads (this build fetches N DUPs, not one pack) so the
@@ -16430,7 +16559,8 @@ function Invoke-DATDellLatestDriverPackage {
         $null = Invoke-DATDriverFilePackaging -FilePath $stagingDir -OEM $OEM -Model $Model `
             -OS $WindowsVersion -Destination $packageDest -Platform $packagingPlatform `
             -CustomDriverPath $CustomDriverPath -DownloadOnlyExtractDestination $DownloadDestination `
-            -PackageVersion $buildVersion -Components $dellComponents.ToArray()
+            -PackageVersion $buildVersion -Components $dellComponents.ToArray() `
+            -ExcludedDownloads @($excludedDownloads | ForEach-Object { $_.Item })
     }
     # Where Start-DATModelProcessing finds this build's drivers (see Test-DATDownloadOnlyResult)
     if ($RunningMode -eq 'Download Only') {
@@ -16457,7 +16587,7 @@ function Invoke-DATDellLatestDriverPackage {
     # conclusion, so it does not get the stamp: Test-DATLatestCadenceElapsed treats a missing
     # timestamp as due, which puts the model back through the gate on the next run.
     try {
-        $builtIdentifiers = @($extractedIdentifiers) + @($nonDriverIdentifiers)
+        $builtIdentifiers = @($extractedIdentifiers) + @($nonDriverIdentifiers) + @($excludedIdentifiers)
         $builtFingerprint = Get-DATDellDUPFingerprint -Identifiers $builtIdentifiers
         $manifestSave = Get-DATDellLatestManifest
         $existingRef = $manifestSave[$manifestKey]
@@ -16475,6 +16605,7 @@ function Invoke-DATDellLatestDriverPackage {
             intuneAppId        = if ($existingRef) { "$($existingRef.intuneAppId)" } else { '' }
             configMgrPackageId = if ($existingRef) { "$($existingRef.configMgrPackageId)" } else { '' }
         }
+        if (@($global:DATExcludedDriversResult).Count -gt 0) { $manifestSave[$manifestKey] | Add-Member -NotePropertyName excludedDrivers -NotePropertyValue @($global:DATExcludedDriversResult) -Force }
         if ($customDriverHash) { $manifestSave[$manifestKey] | Add-Member -NotePropertyName customDriverHash -NotePropertyValue $customDriverHash -Force }
         [void](Save-DATDellLatestManifest -Manifest $manifestSave)
         if ($failedComponents -gt 0) {
@@ -16815,6 +16946,21 @@ function Invoke-DATLenovoLatestDriverPackage {
 
     $buildVersion = if ($listUnchanged) { "$($entry.version)" } else { (Get-Date -Format 'ddMMyyyy') }
 
+    # Exclude rules (Settings\DriverOverrides.json): a package that a rule is certain to match is not
+    # downloaded. It is a settled outcome, so it still counts towards the fingerprint below.
+    $excludedIdentifiers = @()
+    $excludedDownloads = @()
+    $global:DATExcludedDriversResult = @()
+    if (-not $global:DATDriverPackExplorerRun) {
+        $excludedDownloads = @(Get-DATExcludedDownload -OEM $OEM -Model $Model -Entry $entry -CurrentHash $customDriverHash -FileNames @($selected | ForEach-Object { $_.FileName }))
+    }
+    if ($excludedDownloads.Count -gt 0) {
+        $excludedFiles = @($excludedDownloads | ForEach-Object { $_.FileName })
+        $excludedIdentifiers = @($selected | Where-Object { $excludedFiles -contains $_.FileName } | ForEach-Object { "$($_.Id)|$($_.Version)" })
+        $selected = @($selected | Where-Object { $excludedFiles -notcontains $_.FileName })
+        $global:DATExcludedDriversResult = @($excludedDownloads | ForEach-Object { $_.Item })
+    }
+
     # -- 4. Download, verify and extract each selected package --
     $total = $selected.Count
     if ($total -gt 1) {
@@ -16912,7 +17058,8 @@ function Invoke-DATLenovoLatestDriverPackage {
         $null = Invoke-DATDriverFilePackaging -FilePath $stagingDir -OEM $OEM -Model $Model `
             -OS "$WindowsVersion $WindowsBuild" -Destination $packageDest -Platform $packagingPlatform `
             -CustomDriverPath $CustomDriverPath -DownloadOnlyExtractDestination $DownloadDestination `
-            -PackageVersion $buildVersion -Components $lnvComponents.ToArray()
+            -PackageVersion $buildVersion -Components $lnvComponents.ToArray() `
+            -ExcludedDownloads @($excludedDownloads | ForEach-Object { $_.Item })
     }
     # Where Start-DATModelProcessing finds this build's drivers (see Test-DATDownloadOnlyResult)
     if ($RunningMode -eq 'Download Only') {
@@ -16935,7 +17082,7 @@ function Invoke-DATLenovoLatestDriverPackage {
     # does not start the cadence -- it has not been checked to a conclusion, and
     # Test-DATLatestCadenceElapsed treats a missing timestamp as due (#948).
     try {
-        $builtIdentifiers = @($extractedIdentifiers) + @($nonDriverIdentifiers)
+        $builtIdentifiers = @($extractedIdentifiers) + @($nonDriverIdentifiers) + @($excludedIdentifiers)
         $builtFingerprint = Get-DATLenovoPackageFingerprint -Identifiers $builtIdentifiers
         $manifestSave = Get-DATLenovoLatestManifest
         $existingRef = $manifestSave[$manifestKey]
@@ -16953,6 +17100,7 @@ function Invoke-DATLenovoLatestDriverPackage {
             intuneAppId        = if ($existingRef) { "$($existingRef.intuneAppId)" } else { '' }
             configMgrPackageId = if ($existingRef) { "$($existingRef.configMgrPackageId)" } else { '' }
         }
+        if (@($global:DATExcludedDriversResult).Count -gt 0) { $manifestSave[$manifestKey] | Add-Member -NotePropertyName excludedDrivers -NotePropertyValue @($global:DATExcludedDriversResult) -Force }
         if ($customDriverHash) { $manifestSave[$manifestKey] | Add-Member -NotePropertyName customDriverHash -NotePropertyValue $customDriverHash -Force }
         [void](Save-DATLenovoLatestManifest -Manifest $manifestSave)
         if ($failedPackages -gt 0) {

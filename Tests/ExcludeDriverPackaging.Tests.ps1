@@ -21,7 +21,8 @@ $real = @('Invoke-DATDriverFilePackaging', 'New-DATDriverManifest', 'ConvertTo-D
     'Get-DATDriverOverridesPath', 'Get-DATDriverOverrides', 'Select-DATCustomDriverEntry', 'Resolve-DATCustomDriverFolder', 'Get-DATInfHardwareId',
     'Get-DATFolderInfHardwareId', 'Get-DATSourceComponentPath', 'Get-DATCustomDriverOverlap', 'Get-DATCustomDriverHash', 'Test-DATCustomDriverHashChanged',
     'Get-DATModelCustomDriver', 'Get-DATModelCustomDriverHash', 'Invoke-DATCustomDriverInjection',
-    'Get-DATDriverExcludeRule', 'Get-DATInfProvider', 'Test-DATDriverExcludeMatch', 'Get-DATModelExcludeRule', 'Invoke-DATDriverExclusion')
+    'Get-DATDriverExcludeRule', 'Get-DATInfProvider', 'Test-DATDriverExcludeMatch', 'Get-DATModelExcludeRule', 'Invoke-DATDriverExclusion',
+    'Get-DATLatestStagingName', 'Select-DATExcludedDownload', 'Get-DATExcludedDownload')
 function Get-ModuleFunctions([string]$Path) {
     $tree = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $Path), [ref]$null, [ref]$null)
     $found = @{}
@@ -78,13 +79,16 @@ New-Item -Path $global:TempDirectory -ItemType Directory -Force | Out-Null
 $overridesFile = Join-Path $global:SettingsDirectory 'DriverOverrides.json'
 $customRoot = Join-Path $global:SettingsDirectory 'CustomDrivers'
 $script:NvidiaVersion = '32.0.15.9999'
+$script:NvidiaStaged = $true
 
 # The staging folder of a Latest Drivers build: one folder per component (Dell DUP names here; an
 # HP SoftPaq number or a Lenovo package name is the same layout)
 function New-LatestStaging([string]$Path) {
     if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Recurse -Force }
-    New-TestInf -Path (Join-Path $Path 'Video_NVIDIA_F1K2T\Display.Driver\nvdm.inf') -Ids @('PCI\VEN_10DE&DEV_25B6', 'PCI\VEN_10DE&DEV_25B8') -Version $script:NvidiaVersion -Provider 'NVIDIA'
-    New-TestInf -Path (Join-Path $Path 'Video_NVIDIA_F1K2T\HDAudio\nvhda.inf') -Ids @('HDAUDIO\FUNC_01&VEN_10DE') -Version '1.4.5.3' -Class 'MEDIA' -Provider 'NVIDIA'
+    if ($script:NvidiaStaged) {
+        New-TestInf -Path (Join-Path $Path 'Video_NVIDIA_F1K2T\Display.Driver\nvdm.inf') -Ids @('PCI\VEN_10DE&DEV_25B6', 'PCI\VEN_10DE&DEV_25B8') -Version $script:NvidiaVersion -Provider 'NVIDIA'
+        New-TestInf -Path (Join-Path $Path 'Video_NVIDIA_F1K2T\HDAudio\nvhda.inf') -Ids @('HDAUDIO\FUNC_01&VEN_10DE') -Version '1.4.5.3' -Class 'MEDIA' -Provider 'NVIDIA'
+    }
     New-TestInf -Path (Join-Path $Path 'Video_Intel_9XW3M\Graphics\igdlh.inf') -Ids @('PCI\VEN_8086&DEV_A7A0') -Version '32.0.101.1' -Provider 'Intel'
     New-TestInf -Path (Join-Path $Path 'Audio_Realtek_7HV5C\hdx.inf') -Ids @('HDAUDIO\FUNC_01&VEN_10EC') -Version '6.0.9.1' -Class 'MEDIA' -Provider 'Realtek'
 }
@@ -104,7 +108,7 @@ $latestComponents = @(
 
 # One build through the packaging step. Returns the files of the package, the manifest and the error.
 function Invoke-TestBuild {
-    param([string]$OEM = 'Dell', [string]$Model = 'Latitude 5440', [switch]$Pack, [string]$CustomDriverPath)
+    param([string]$OEM = 'Dell', [string]$Model = 'Latitude 5440', [switch]$Pack, [string]$CustomDriverPath, [object[]]$ExcludedDownloads)
     $staging = Join-Path $root 'Staging'
     if ($Pack) { New-PackStaging $staging } else { New-LatestStaging $staging }
     $out = Join-Path $root 'Out'
@@ -115,6 +119,8 @@ function Invoke-TestBuild {
         DownloadOnlyExtractDestination = $out; PackageVersion = '30122026' }
     if (-not $Pack) { $params['Components'] = $latestComponents }
     if ($CustomDriverPath) { $params['CustomDriverPath'] = $CustomDriverPath }
+    if ($ExcludedDownloads) { $params['ExcludedDownloads'] = $ExcludedDownloads }
+    $global:DATExcludedDriversResult = @()
     $thrown = ''
     try { $null = Invoke-DATDriverFilePackaging @params } catch { $thrown = "$($_.Exception.Message)" }
     $extracted = Join-Path $out 'Extracted'
@@ -179,6 +185,7 @@ $item = @($excluded.Manifest.excludedDrivers)[0]
 Assert-That (@($excluded.Manifest.excludedDrivers).Count -eq 1 -and $item.rule -eq 'NVIDIA graphics' -and $item.reason -eq 'NoHardware' -and $item.component -eq 'Video_NVIDIA_F1K2T') 'excludedDrivers names the rule, the reason and the component'
 Assert-That (@($item.infs).Count -eq 2 -and @($item.infs | Where-Object { $_.inf -eq 'nvdm.inf' })[0].version -eq '32.0.15.9999' -and @($item.infs | Where-Object { $_.inf -eq 'nvhda.inf' })[0].class -eq 'MEDIA') 'with the INF files and versions that were removed'
 Assert-That ($item.PSObject.Properties.Name -notcontains 'fullPath') 'and no path of the build machine'
+Assert-That ($item.downloaded -eq $true -and $item.newerVersion -eq '') 'it was downloaded and then removed, and there is no notice of a newer version'
 Assert-That ($excluded.Manifest.driverInfCount -eq 2 -and @($excluded.Manifest.drivers | Where-Object { $_.inf -like 'nv*' }).Count -eq 0) 'the driver list is what the package has'
 Assert-That ($excluded.Manifest.customDriverHash -match '^[0-9a-f]{64}$' -and $excluded.Manifest.customDriverHash -eq (Get-DATModelCustomDriverHash -OEM 'Dell' -Model 'Latitude 5440')) 'customDriverHash is the hash the Latest Drivers manifest compares'
 Assert-That (@($excluded.Log | Where-Object { $_ -like "1 *Exclude rule 'NVIDIA graphics' (NoHardware) matches the source component Video_NVIDIA_F1K2T (2 .inf file(s)) -- removing it*" }).Count -eq 1) 'the log says what was removed, and why'
@@ -225,6 +232,60 @@ Assert-That ($newer.Error -eq '' -and @($newer.Files | Where-Object { $_ -like '
 $item = @($newer.Manifest.excludedDrivers)[0]
 Assert-That ($item.reason -eq 'Broken' -and $item.brokenVersion -eq '32.0.15.9999' -and @($item.infs | Where-Object { $_.inf -eq 'nvdm.inf' })[0].version -eq '33.0.1.1') 'the manifest has the version that was broken and the newer one that was removed'
 Assert-That ($newer.Manifest.customDriverHash -eq $hashBroken) 'and the hash is the same: the rule did not change'
+
+Write-Host 'The notice of a newer version than the broken one'
+Assert-That ($item.newerVersion -eq '33.0.1.1') 'newerVersion in the manifest is the version the sources have now'
+Assert-That (@($newer.Log | Where-Object { $_ -like "2 *Exclude rule 'NVIDIA broken' keeps Video_NVIDIA_F1K2T out because version 32.0.15.9999 is broken, and the sources now have version 33.0.1.1 -- test it, and remove the rule if it works*" }).Count -eq 1) 'and the log has a warning that says what to do'
+$same = Invoke-TestBuild
+Assert-That (@($same.Manifest.excludedDrivers)[0].newerVersion -eq '' -and @($same.Log | Where-Object { $_ -like '2 *Exclude rule*' }).Count -eq 0) 'the broken version itself: no notice'
+Set-Overrides @(@{ Name = 'NVIDIA broken'; OEM = @('Dell'); Models = @('Latitude 5440'); Class = 'Display'; Provider = 'NVIDIA'; Reason = 'Broken'; BrokenVersion = '32.0.16' })
+$older = Invoke-TestBuild
+Assert-That (@($older.Manifest.excludedDrivers)[0].newerVersion -eq '' -and @($older.Log | Where-Object { $_ -like '2 *Exclude rule*' }).Count -eq 0) 'a version below the broken one, written with three parts: no notice'
+$script:NvidiaVersion = '33.0.1.1'
+Set-Overrides @(@{ Name = 'NVIDIA broken'; OEM = @('Dell'); Models = @('Latitude 5440'); Class = 'Display'; Provider = 'NVIDIA'; Reason = 'Broken' })
+$noVersion = Invoke-TestBuild
+Assert-That ($noVersion.Error -eq '' -and @($noVersion.Manifest.excludedDrivers)[0].newerVersion -eq '' -and @($noVersion.Log | Where-Object { $_ -like '2 *Exclude rule*' }).Count -eq 0) 'Broken without a BrokenVersion: nothing to compare with, no notice'
+Set-Overrides @(@{ Name = 'NVIDIA gone'; OEM = @('Dell'); Models = @('Latitude 5440'); Class = 'Display'; Provider = 'NVIDIA'; Reason = 'NoHardware' })
+$noHardware = Invoke-TestBuild
+Assert-That (@($noHardware.Manifest.excludedDrivers)[0].newerVersion -eq '' -and @($noHardware.Log | Where-Object { $_ -like '2 *Exclude rule*' }).Count -eq 0) 'the reason NoHardware: never a notice, whatever the version'
+Set-Overrides @(@{ Name = 'NVIDIA audio'; OEM = @('Dell'); Models = @('Latitude 5440'); NamePattern = 'nvhda.inf'; Reason = 'Broken'; BrokenVersion = '1.4.5.3' })
+$otherInf = Invoke-TestBuild
+Assert-That (@($otherInf.Files | Where-Object { $_ -like 'Video_NVIDIA_F1K2T/*' }).Count -eq 0 -and @($otherInf.Manifest.excludedDrivers)[0].newerVersion -eq '') 'only the INF files the rule matched are compared, not the others in the component'
+$script:NvidiaVersion = '32.0.15.9999'
+
+Write-Host 'Components a Latest Drivers build left out before the download'
+Set-Overrides @(@{ Name = 'NVIDIA broken'; OEM = @('Dell'); Models = @('Latitude 5440'); Class = 'Display'; Provider = 'NVIDIA'; Reason = 'Broken'; BrokenVersion = '32.0.15.1' })
+$learned = Invoke-TestBuild
+$resultAfterBuild = @($global:DATExcludedDriversResult)
+Assert-That ($resultAfterBuild.Count -eq 1 -and $resultAfterBuild[0]['component'] -eq 'Video_NVIDIA_F1K2T' -and $resultAfterBuild[0]['newerVersion'] -eq '32.0.15.9999') 'a build leaves what it removed for the Latest Drivers manifest entry'
+$leftOut = [ordered]@{ rule = 'NVIDIA broken'; reason = 'Broken'; brokenVersion = '32.0.15.1'; component = 'Video_NVIDIA_F1K2T'
+    infs = @([ordered]@{ inf = 'nvdm.inf'; class = 'Display'; version = '32.0.15.9999'; date = '01/02/2026' }); newerVersion = '32.0.15.9999'; downloaded = $false }
+$script:NvidiaStaged = $false
+$skipped = Invoke-TestBuild -ExcludedDownloads @($leftOut)
+$script:NvidiaStaged = $true
+Assert-That ($skipped.Error -eq '' -and (($skipped.Files | Where-Object { $_ -ne 'DATDriverManifest.json' }) -join '|') -eq (($learned.Files | Where-Object { $_ -ne 'DATDriverManifest.json' }) -join '|')) 'the package without the download is the package with the download removed'
+$item = @($skipped.Manifest.excludedDrivers)[0]
+Assert-That (@($skipped.Manifest.excludedDrivers).Count -eq 1 -and $item.component -eq 'Video_NVIDIA_F1K2T' -and $item.downloaded -eq $false -and @($item.infs)[0].version -eq '32.0.15.9999') 'the manifest lists the component as not downloaded, with the INF files the last build found'
+Assert-That ($skipped.Manifest.customDriverHash -eq $learned.Manifest.customDriverHash) 'the hash is the same'
+Assert-That (@($skipped.Log | Where-Object { $_ -like "*Exclude rule 'NVIDIA broken'*nothing removed*" }).Count -eq 0) 'the log does not say that the rule matched nothing'
+Assert-That (@($skipped.Log | Where-Object { $_ -like "2 *Exclude rule 'NVIDIA broken' keeps Video_NVIDIA_F1K2T out because version 32.0.15.1 is broken, and the sources now have version 32.0.15.9999*" }).Count -eq 1) 'the notice of a newer version is repeated at every build'
+Assert-That (@($global:DATExcludedDriversResult).Count -eq 1 -and @($global:DATExcludedDriversResult)[0]['downloaded'] -eq $false) 'and the component is kept for the next build'
+foreach ($build in @(
+        @{ OEM = 'Dell'; Save = 'Save-DATDellLatestManifest -Manifest $manifestSave'; Components = '$dellComponents'; Fingerprint = 'Get-DATDellDUPFingerprint' }
+        @{ OEM = 'Lenovo'; Save = 'Save-DATLenovoLatestManifest -Manifest $manifestSave'; Components = '$lnvComponents'; Fingerprint = 'Get-DATLenovoPackageFingerprint' }
+    )) {
+    $text = "$(@($moduleFunctions.GetEnumerator() | Where-Object { $_.Value.Contains($build.Save) -and $_.Value.Contains('Test-DATLatestCadenceElapsed -LastActivity') } | ForEach-Object { $_.Value })[0])"
+    $iSelect = $text.IndexOf('$excludedDownloads = @(Get-DATExcludedDownload -OEM $OEM -Model $Model -Entry $entry -CurrentHash $customDriverHash -FileNames @($selected | ForEach-Object { $_.FileName }))')
+    $iFilter = $text.IndexOf('$selected = @($selected | Where-Object { $excludedFiles -notcontains $_.FileName })')
+    $iTotal = $text.IndexOf('$total = $selected.Count')
+    $iDownload = $text.IndexOf('Invoke-DATConcurrentDriverDownload -Items')
+    Assert-That ($iSelect -gt 0 -and $iFilter -gt $iSelect -and $iTotal -gt $iFilter -and $iDownload -gt $iTotal) "$($build.OEM): the downloads a rule is certain to match are taken out before the count and the download"
+    $iFingerprint = $text.IndexOf("`$fingerprint = $($build.Fingerprint) -Identifiers `$identifiers")
+    Assert-That ($iFingerprint -gt 0 -and $iFingerprint -lt $iSelect -and $text.Contains('$builtIdentifiers = @($extractedIdentifiers) + @($nonDriverIdentifiers) + @($excludedIdentifiers)')) "$($build.OEM): they still count in the fingerprint, so the model is not built again for them"
+    $iHandOver = $text.IndexOf("-Components $($build.Components).ToArray() ``")
+    Assert-That ($iHandOver -gt $iDownload -and $text.IndexOf('-ExcludedDownloads @($excludedDownloads | ForEach-Object { $_.Item })', $iHandOver) -lt ($iHandOver + 120)) "$($build.OEM): they are handed to the packaging step for the manifest"
+    Assert-That ($text.Contains('Add-Member -NotePropertyName excludedDrivers -NotePropertyValue @($global:DATExcludedDriversResult) -Force')) "$($build.OEM): what was removed is kept with the manifest entry for the next build"
+}
 
 Write-Host 'A rule that matches nothing'
 Set-Overrides @(@{ Name = 'AMD graphics'; OEM = @('Dell'); Models = @('*'); HardwareId = 'PCI\VEN_1002'; Reason = 'NoHardware' })
