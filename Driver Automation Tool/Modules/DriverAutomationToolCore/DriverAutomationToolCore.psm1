@@ -3285,7 +3285,8 @@ function Get-DATDriverOverrides {
         Reads and validates the CustomDrivers list of a DriverOverrides.json file.
     .DESCRIPTION
         Returns one object per entry with Name, Folder, OEM, Models, ReplaceSources,
-        AllowPartialOverlap, NotifyOnNewer and Reason. A missing or empty file yields no entries.
+        NotifyOnNewer and Reason. A missing or empty file yields no entries. A field the tool
+        does not know is ignored.
         A file that cannot be parsed, or an entry that is not valid, throws with every problem
         listed, so a typing error never silently drops a driver from a build. Reads only.
     #>
@@ -3328,7 +3329,7 @@ function Get-DATDriverOverrides {
             $lists[$field] = [string[]]$values
         }
         $flags = @{}
-        foreach ($field in 'ReplaceSources', 'AllowPartialOverlap', 'NotifyOnNewer') {
+        foreach ($field in 'ReplaceSources', 'NotifyOnNewer') {
             $value = $false
             $property = $item.PSObject.Properties[$field]
             if ($null -ne $property -and $null -ne $property.Value) {
@@ -3344,7 +3345,6 @@ function Get-DATDriverOverrides {
             OEM                 = $lists['OEM']
             Models              = $lists['Models']
             ReplaceSources      = $flags['ReplaceSources']
-            AllowPartialOverlap = $flags['AllowPartialOverlap']
             NotifyOnNewer       = $flags['NotifyOnNewer']
             Reason              = "$($item.Reason)".Trim()
         })
@@ -3600,9 +3600,8 @@ function Get-DATCustomDriverHash {
     .SYNOPSIS
         One SHA256 over a model's custom driver entries and the files in their folders.
     .DESCRIPTION
-        Covers what decides the package content: each entry's Name, ReplaceSources and
-        AllowPartialOverlap, and every file in its folder (Path) by relative name, size and
-        SHA256 of the content. Order-independent. A changed, added or removed entry or file
+        Covers what decides the package content: each entry's Name and ReplaceSources, and
+        every file in its folder (Path) by relative name, size and SHA256 of the content. Order-independent. A changed, added or removed entry or file
         gives another hash; Reason, NotifyOnNewer and the OEM and model lists do not, as they do
         not change this model's package. Returns lowercase hex, or '' when there are no entries.
         Reads only.
@@ -3630,7 +3629,7 @@ function Get-DATCustomDriverHash {
         }
         $sortedLines = $lines.ToArray()
         [Array]::Sort($sortedLines, [System.StringComparer]::Ordinal)
-        $header = "entry|$("$($entry.Name)".Trim().ToLowerInvariant())|replace=$([int][bool]$entry.ReplaceSources)|partial=$([int][bool]$entry.AllowPartialOverlap)"
+        $header = "entry|$("$($entry.Name)".Trim().ToLowerInvariant())|replace=$([int][bool]$entry.ReplaceSources)"
         $blocks.Add((@($header) + $sortedLines) -join "`n")
     }
     $sortedBlocks = $blocks.ToArray()
@@ -3709,7 +3708,6 @@ function Get-DATModelCustomDriver {
                 Name                = $entry.Name
                 Path                = $path
                 ReplaceSources      = $entry.ReplaceSources
-                AllowPartialOverlap = $entry.AllowPartialOverlap
                 NotifyOnNewer       = $entry.NotifyOnNewer
                 Reason              = $entry.Reason
                 Infs                = $infs
@@ -3752,10 +3750,11 @@ function Invoke-DATCustomDriverInjection {
         Each entry (Get-DATModelCustomDriver) is copied to CustomDrivers\<Name> in the driver
         folder. An entry with ReplaceSources first removes the source components that install on
         the same hardware IDs (Get-DATCustomDriverOverlap), so the custom driver is the one
-        Windows gets. When a removed component covers hardware IDs that nothing else in the
-        package covers, the IDs are logged and the build stops unless the entry has
-        AllowPartialOverlap. Everything is worked out before anything is removed. Returns what was
-        done for DATDriverManifest.json (customDrivers, removedForCustom, customDriverHash).
+        Windows gets. Whoever put the driver in the folder has judged that it fits the model, so
+        the component is removed even when it covers hardware IDs that nothing else in the
+        package covers: those IDs are logged as a warning and listed in the manifest
+        (uncoveredHardwareIds), and the build goes on. Returns what was done for
+        DATDriverManifest.json (customDrivers, removedForCustom, customDriverHash).
     #>
     [CmdletBinding()]
     param (
@@ -3790,7 +3789,6 @@ function Invoke-DATCustomDriverInjection {
                 $infPath = $_.Path
                 @($removedPaths | Where-Object { $infPath -eq $_ -or $infPath.StartsWith($_ + $separator, [System.StringComparison]::OrdinalIgnoreCase) }).Count -eq 0
             } | ForEach-Object { $_.HardwareIds })
-        $refused = New-Object System.Collections.Generic.List[string]
         foreach ($entry in @($Entries | Where-Object { $_.ReplaceSources })) {
             $entryPlans = @($plans | Where-Object { $_.Entry.Name -eq $entry.Name })
             if ($entryPlans.Count -eq 0) {
@@ -3805,7 +3803,6 @@ function Invoke-DATCustomDriverInjection {
                     $sample = @($uncovered | Select-Object -First 20) -join ', '
                     $more = if ($uncovered.Count -gt 20) { " (and $($uncovered.Count - 20) more, all in DATDriverManifest.json)" } else { '' }
                     Write-DATLogEntry -Value "[$OEM] [Warning] - Custom driver '$($entry.Name)': the source component $($overlap.RelativePath) also installs on $($uncovered.Count) hardware ID(s) the custom driver does not cover, which are left without a driver: $sample$more" -Severity 2
-                    if (-not $entry.AllowPartialOverlap) { $refused.Add("'$($entry.Name)' ($($overlap.RelativePath): $($uncovered.Count) hardware ID(s))") }
                 }
                 $removed.Add([ordered]@{
                     customDriver         = $entry.Name
@@ -3816,13 +3813,6 @@ function Invoke-DATCustomDriverInjection {
                     fullPath             = $overlap.Component
                 })
             }
-        }
-        if ($refused.Count -gt 0) {
-            $errorMsg = "Custom drivers for $OEM $Model only partly replace the drivers from the sources: $($refused -join '; '). The hardware IDs are in the log. Set AllowPartialOverlap on the entry in DriverOverrides.json when that is intended."
-            Write-DATLogEntry -Value "[Error] - $errorMsg" -Severity 3 -UpdateUI
-            Set-DATRegistryValue -Name "RunningState" -Value "Error" -Type String
-            Set-DATRegistryValue -Name "RunningMessage" -Value "$errorMsg" -Type String
-            throw $errorMsg
         }
         foreach ($item in $removed) {
             $target = $item['fullPath']
@@ -3849,7 +3839,6 @@ function Invoke-DATCustomDriverInjection {
             path                = "CustomDrivers/$($entry.Name)"
             reason              = $entry.Reason
             replaceSources      = [bool]$entry.ReplaceSources
-            allowPartialOverlap = [bool]$entry.AllowPartialOverlap
             notifyOnNewer       = [bool]$entry.NotifyOnNewer
             fileCount           = $fileCount
             hardwareIdCount     = @($entry.Infs | ForEach-Object { $_.HardwareIds } | Select-Object -Unique).Count

@@ -219,17 +219,16 @@ Assert-That ($kept.Error -eq '' -and ($kept.Files -contains 'CustomDrivers/Displ
 Write-Host 'Partial overlap'
 Remove-Item -LiteralPath (Join-Path $customRoot 'NVIDIA-573.24\HDAudio') -Recurse -Force
 New-TestInf -Path (Join-Path $customRoot 'NVIDIA-573.24\Display.Driver\nvdm.inf') -Ids @('PCI\VEN_10DE&DEV_25B6') -Version '32.0.15.7324' -Provider 'NVIDIA'
-$refused = Invoke-TestBuild
-Assert-That ($refused.Error -like "Custom drivers for Dell Latitude 5440 only partly replace the drivers from the sources: 'NVIDIA-573.24' (Video_NVIDIA_F1K2T: 2 hardware ID(s))*AllowPartialOverlap*") 'the build of the model is refused, naming the entry and the switch'
-Assert-That (@($refused.Log | Where-Object { $_ -like "2 *Custom driver 'NVIDIA-573.24': the source component Video_NVIDIA_F1K2T also installs on 2 hardware ID(s)*left without a driver: HDAUDIO\FUNC_01&VEN_10DE, PCI\VEN_10DE&DEV_25B8*" }).Count -eq 1) 'the log lists the hardware IDs that would be left without a driver'
-Assert-That (@($refused.Log | Where-Object { $_ -like '3 `[Error`] - Custom drivers for Dell Latitude 5440 only partly replace*' }).Count -eq 1) 'and the error'
-Assert-That ($null -eq $refused.Manifest) 'no package content is produced'
-Assert-That (@(Get-RelativeFiles (Join-Path $global:TempDirectory 'Build') | Where-Object { $_ -like '*Video_NVIDIA_F1K2T/*' }).Count -eq 6 -and @(Get-RelativeFiles (Join-Path $global:TempDirectory 'Build') | Where-Object { $_ -like '*CustomDrivers/*' }).Count -eq 0) 'nothing was removed or added before the refusal'
-Set-Overrides @(@{ Name = 'NVIDIA-573.24'; OEM = @('Dell'); Models = @('Latitude 5440'); ReplaceSources = $true; AllowPartialOverlap = $true })
-$allowed = Invoke-TestBuild
-Assert-That ($allowed.Error -eq '' -and @($allowed.Files | Where-Object { $_ -like 'Video_NVIDIA_F1K2T/*' }).Count -eq 0) 'with AllowPartialOverlap the component is removed'
-Assert-That ((@(@($allowed.Manifest.removedForCustom)[0].uncoveredHardwareIds) -join '|') -eq 'HDAUDIO\FUNC_01&VEN_10DE|PCI\VEN_10DE&DEV_25B8') 'the manifest lists the IDs left without a driver'
-Assert-That (@($allowed.Log | Where-Object { $_ -like "2 *left without a driver: HDAUDIO\FUNC_01&VEN_10DE, PCI\VEN_10DE&DEV_25B8*" }).Count -eq 1) 'and the log still warns'
+$partial = Invoke-TestBuild
+Assert-That ($partial.Error -eq '') 'the build goes on: whoever chose the driver has judged that it fits the model'
+Assert-That (@($partial.Files | Where-Object { $_ -like 'Video_NVIDIA_F1K2T/*' }).Count -eq 0 -and ($partial.Files -contains 'CustomDrivers/NVIDIA-573.24/Display.Driver/nvdm.inf')) 'the source component is removed and the custom folder added'
+Assert-That (@($partial.Log | Where-Object { $_ -like "2 *Custom driver 'NVIDIA-573.24': the source component Video_NVIDIA_F1K2T also installs on 2 hardware ID(s)*left without a driver: HDAUDIO\FUNC_01&VEN_10DE, PCI\VEN_10DE&DEV_25B8*" }).Count -eq 1) 'the log warns with the number of hardware IDs left without a driver, and the IDs'
+Assert-That (@($partial.Log | Where-Object { $_ -like '3 *' }).Count -eq 0) 'and there is no error'
+Assert-That ((@(@($partial.Manifest.removedForCustom)[0].uncoveredHardwareIds) -join '|') -eq 'HDAUDIO\FUNC_01&VEN_10DE|PCI\VEN_10DE&DEV_25B8') 'the manifest lists the IDs left without a driver'
+Assert-That (@($partial.Manifest.customDrivers)[0].PSObject.Properties.Name -notcontains 'allowPartialOverlap') 'and has no switch for it'
+Set-Overrides @(@{ Name = 'NVIDIA-573.24'; OEM = @('Dell'); Models = @('Latitude 5440'); ReplaceSources = $true; AllowPartialOverlap = $false })
+$oldField = Invoke-TestBuild
+Assert-That ($oldField.Error -eq '' -and @($oldField.Files | Where-Object { $_ -like 'Video_NVIDIA_F1K2T/*' }).Count -eq 0 -and $oldField.Manifest.customDriverHash -eq $partial.Manifest.customDriverHash) 'AllowPartialOverlap in a file from an earlier draft is ignored: the same build, the same hash'
 # A second custom folder that covers the rest: nothing is left without a driver
 New-TestInf -Path (Join-Path $customRoot 'NVIDIA-Rest\rest.inf') -Ids @('HDAUDIO\FUNC_01&VEN_10DE', 'PCI\VEN_10DE&DEV_25B8') -Provider 'NVIDIA'
 Set-Overrides @(@{ Name = 'NVIDIA-573.24'; OEM = @('Dell'); Models = @('*'); ReplaceSources = $true }, @{ Name = 'NVIDIA-Rest'; OEM = @('Dell'); Models = @('*') })
@@ -254,8 +253,9 @@ Assert-That (@($pack.Files | Where-Object { $_ -like '*/video/9XW3M/*' -or $_ -l
 Assert-That (@($pack.Manifest.removedForCustom)[0].component -eq 'Latitude5440/win11/x64/video/F1K2T/Display.Driver' -and @(@($pack.Manifest.removedForCustom)[0].uncoveredHardwareIds).Count -eq 0) 'removedForCustom has the folder inside the pack'
 Assert-That ($pack.Files -contains 'CustomDrivers/NVIDIA-573.24/Display.Driver/nvdm.inf' -and @($pack.Manifest.drivers | Where-Object { $_.inf -eq 'nvdm.inf' }).Count -eq 1) 'and the custom driver is the only one for the device'
 New-TestInf -Path (Join-Path $customRoot 'NVIDIA-573.24\Display.Driver\nvdm.inf') -Ids @('PCI\VEN_10DE&DEV_25B6') -Version '32.0.15.7324' -Provider 'NVIDIA'
-$packRefused = Invoke-TestBuild -Pack
-Assert-That ($packRefused.Error -like "*only partly replace*'NVIDIA-573.24' (Latitude5440*Display.Driver: 1 hardware ID(s))*") 'a partial overlap is refused in a driver pack too'
+$packPartial = Invoke-TestBuild -Pack
+Assert-That ($packPartial.Error -eq '' -and @($packPartial.Files | Where-Object { $_ -like '*/video/F1K2T/Display.Driver/*' }).Count -eq 0 -and (@(@($packPartial.Manifest.removedForCustom)[0].uncoveredHardwareIds) -join '|') -eq 'PCI\VEN_10DE&DEV_25B8') 'a partial overlap in a driver pack: built, with the ID left without a driver in the manifest'
+Assert-That (@($packPartial.Log | Where-Object { $_ -like "2 *also installs on 1 hardware ID(s)*left without a driver: PCI\VEN_10DE&DEV_25B8*" }).Count -eq 1) 'and a warning in the log'
 
 Write-Host 'A broken folder or file stops the model'
 Set-Overrides @(@{ Name = 'Missing'; OEM = @('Dell'); Models = @('*') })

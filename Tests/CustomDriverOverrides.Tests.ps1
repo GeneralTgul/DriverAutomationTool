@@ -51,7 +51,7 @@ Assert-That (@(Get-DATDriverOverrides -Path $file).Count -eq 0) 'a file without 
 Set-Content -LiteralPath $file -Encoding UTF8 -Value @'
 { "CustomDrivers": [
     { "Name": "NVIDIA-573.24", "OEM": ["Dell", "HP"], "Models": ["Latitude 5550", "Precision 3591"],
-      "ReplaceSources": true, "AllowPartialOverlap": false, "NotifyOnNewer": true, "Reason": "32.0.15.9999 breaks docking" },
+      "ReplaceSources": true, "AllowPartialOverlap": "not used any more", "NotifyOnNewer": true, "Reason": "32.0.15.9999 breaks docking" },
     { "Name": "Fingerprint", "Folder": "D:\\Drivers\\Fingerprint", "OEM": "*", "Models": "*" }
 ] }
 '@
@@ -59,10 +59,11 @@ $entries = @(Get-DATDriverOverrides -Path $file)
 Assert-That ($entries.Count -eq 2) 'two entries are read'
 Assert-That ($entries[0].Name -eq 'NVIDIA-573.24' -and $entries[0].Folder -eq 'NVIDIA-573.24') 'Folder defaults to the Name'
 Assert-That (($entries[0].OEM -join ',') -eq 'Dell,HP' -and ($entries[0].Models -join ',') -eq 'Latitude 5550,Precision 3591') 'OEM and Models are lists'
-Assert-That ($entries[0].ReplaceSources -eq $true -and $entries[0].AllowPartialOverlap -eq $false -and $entries[0].NotifyOnNewer -eq $true) 'the three switches are read'
+Assert-That ($entries[0].ReplaceSources -eq $true -and $entries[0].NotifyOnNewer -eq $true) 'the two switches are read'
 Assert-That ($entries[0].Reason -eq '32.0.15.9999 breaks docking') 'the reason is kept'
+Assert-That ($entries[0].PSObject.Properties.Name -notcontains 'AllowPartialOverlap') 'a field the tool does not know, such as AllowPartialOverlap of an earlier draft, is ignored without an error'
 Assert-That ($entries[1].Folder -eq 'D:\Drivers\Fingerprint' -and ($entries[1].OEM -join ',') -eq '*' -and ($entries[1].Models -join ',') -eq '*') 'a single value is a list of one, and Folder can be a full path'
-Assert-That ($entries[1].ReplaceSources -eq $false -and $entries[1].AllowPartialOverlap -eq $false -and $entries[1].NotifyOnNewer -eq $false) 'a switch that is left out is off'
+Assert-That ($entries[1].ReplaceSources -eq $false -and $entries[1].NotifyOnNewer -eq $false) 'a switch that is left out is off'
 
 Set-Content -LiteralPath $file -Value '{ "CustomDrivers": [ { "Name": "A", ' -Encoding UTF8
 Assert-That ((Get-Thrown { Get-DATDriverOverrides -Path $file }) -like 'DriverOverrides.json is not valid JSON*') 'a file that is not JSON throws'
@@ -158,8 +159,8 @@ $folderB = Join-Path $root 'hash\B'
 New-TestInf -Path (Join-Path $folderA 'a.inf') -Ids @('PCI\VEN_0001')
 Set-Content -LiteralPath (Join-Path $folderA 'a.sys') -Value 'binary one' -Encoding ASCII
 New-TestInf -Path (Join-Path $folderB 'sub\b.inf') -Ids @('PCI\VEN_0002')
-$a = [pscustomobject]@{ Name = 'A'; Path = $folderA; ReplaceSources = $true; AllowPartialOverlap = $false; NotifyOnNewer = $true; Reason = 'broken' }
-$b = [pscustomobject]@{ Name = 'B'; Path = $folderB; ReplaceSources = $false; AllowPartialOverlap = $false; NotifyOnNewer = $false; Reason = '' }
+$a = [pscustomobject]@{ Name = 'A'; Path = $folderA; ReplaceSources = $true; NotifyOnNewer = $true; Reason = 'broken' }
+$b = [pscustomobject]@{ Name = 'B'; Path = $folderB; ReplaceSources = $false; NotifyOnNewer = $false; Reason = '' }
 $hash = Get-DATCustomDriverHash -Entries @($a, $b)
 Assert-That ($hash -match '^[0-9a-f]{64}$') 'it is a SHA256 in lower case'
 Assert-That ((Get-DATCustomDriverHash -Entries @($a, $b)) -eq $hash) 'nothing changed: the same hash'
@@ -170,8 +171,8 @@ $a2 = $a.PSObject.Copy(); $a2.Reason = 'another reason'; $a2.NotifyOnNewer = $fa
 Assert-That ((Get-DATCustomDriverHash -Entries @($a2, $b)) -eq $hash) 'the reason and NotifyOnNewer do not change the package, so not the hash'
 $a3 = $a.PSObject.Copy(); $a3.ReplaceSources = $false
 Assert-That ((Get-DATCustomDriverHash -Entries @($a3, $b)) -ne $hash) 'ReplaceSources changed: another hash'
-$a4 = $a.PSObject.Copy(); $a4.AllowPartialOverlap = $true
-Assert-That ((Get-DATCustomDriverHash -Entries @($a4, $b)) -ne $hash) 'AllowPartialOverlap changed: another hash'
+$a4 = $a.PSObject.Copy(); $a4 | Add-Member -NotePropertyName AllowPartialOverlap -NotePropertyValue $true
+Assert-That ((Get-DATCustomDriverHash -Entries @($a4, $b)) -eq $hash) 'a field the tool does not know does not change the hash'
 Set-Content -LiteralPath (Join-Path $folderA 'a.sys') -Value 'binary two' -Encoding ASCII
 $changed = Get-DATCustomDriverHash -Entries @($a, $b)
 Assert-That ($changed -ne $hash) 'a file with new content of the same size: another hash'
@@ -183,7 +184,7 @@ Remove-Item -LiteralPath (Join-Path $folderA 'a.cat') -Force
 Rename-Item -LiteralPath (Join-Path $folderA 'a.sys') -NewName 'b.sys'
 Assert-That ((Get-DATCustomDriverHash -Entries @($a, $b)) -ne $hash) 'a file renamed: another hash'
 Rename-Item -LiteralPath (Join-Path $folderA 'b.sys') -NewName 'a.sys'
-$gone = [pscustomobject]@{ Name = 'A'; Path = (Join-Path $root 'hash\missing'); ReplaceSources = $true; AllowPartialOverlap = $false }
+$gone = [pscustomobject]@{ Name = 'A'; Path = (Join-Path $root 'hash\missing'); ReplaceSources = $true }
 Assert-That ((Get-DATCustomDriverHash -Entries @($gone, $b)) -match '^[0-9a-f]{64}$' -and (Get-DATCustomDriverHash -Entries @($gone, $b)) -ne $hash) 'a folder that is missing still hashes, differently'
 
 Write-Host 'Comparing with the Latest Drivers manifest'
