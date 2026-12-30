@@ -2997,7 +2997,8 @@ function New-DATDriverManifest {
         [Parameter(Mandatory = $true)][AllowEmptyString()][string]$OS,
         [AllowEmptyString()][string]$PackageVersion = '',
         [object[]]$Components = @(),
-        [AllowEmptyString()][string]$Source = ''
+        [AllowEmptyString()][string]$Source = '',
+        [AllowNull()][object]$CustomDrivers = $null
     )
     try {
         if (-not (Test-Path -Path $TargetFolder -PathType Container)) { return $null }
@@ -3051,6 +3052,13 @@ function New-DATDriverManifest {
             driverInfCount = $drivers.Count
             components     = @($Components)
             drivers        = $drivers
+        }
+        # Persistent custom drivers (Invoke-DATCustomDriverInjection): what was added and what it
+        # replaced. Only present when the model has such drivers, so every other manifest is unchanged.
+        if ($null -ne $CustomDrivers) {
+            $manifest['customDrivers'] = @($CustomDrivers.customDrivers)
+            $manifest['removedForCustom'] = @($CustomDrivers.removedForCustom)
+            $manifest['customDriverHash'] = "$($CustomDrivers.customDriverHash)"
         }
 
         $manifestPath = Join-Path $TargetFolder 'DATDriverManifest.json'
@@ -3254,6 +3262,609 @@ function Invoke-DATTakeOwnership {
     return $result.ExitCode
 }
 
+#region Persistent custom drivers (Settings\DriverOverrides.json)
+# Custom driver folders saved per OEM and model, added to the package on every build (UI and
+# headless), next to the -CustomDriverPath of a single run. Nothing here runs unless
+# Settings\DriverOverrides.json exists and lists a folder for the model being built.
+
+function Get-DATDriverOverridesPath {
+    <#
+    .SYNOPSIS
+        Returns the full path to the driver overrides file (DriverOverrides.json) under Settings.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+    $settingsDir = Get-DATSettingsDirectory
+    return (Join-Path $settingsDir 'DriverOverrides.json')
+}
+
+function Get-DATDriverOverrides {
+    <#
+    .SYNOPSIS
+        Reads and validates the CustomDrivers list of a DriverOverrides.json file.
+    .DESCRIPTION
+        Returns one object per entry with Name, Folder, OEM, Models, ReplaceSources,
+        AllowPartialOverlap, NotifyOnNewer and Reason. A missing or empty file yields no entries.
+        A file that cannot be parsed, or an entry that is not valid, throws with every problem
+        listed, so a typing error never silently drops a driver from a build. Reads only.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$Path
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @() }
+    $raw = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
+    if ([string]::IsNullOrWhiteSpace($raw)) { return @() }
+    try {
+        $json = $raw | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        throw "DriverOverrides.json is not valid JSON ($Path): $($_.Exception.Message)"
+    }
+    if ($null -eq $json -or $null -eq $json.PSObject.Properties['CustomDrivers']) { return @() }
+
+    $problems = New-Object System.Collections.Generic.List[string]
+    $entries = New-Object System.Collections.Generic.List[object]
+    $seenNames = @{}
+    $index = 0
+    foreach ($item in @($json.CustomDrivers)) {
+        $index++
+        if ($null -eq $item) { continue }
+        $name = "$($item.Name)".Trim()
+        $label = if ($name) { "'$name'" } else { "#$index" }
+        if (-not $name) {
+            $problems.Add("entry #$index has no Name")
+        } elseif ($name.IndexOfAny([char[]]'\/:*?"<>|') -ge 0 -or $name -eq '.' -or $name -eq '..') {
+            $problems.Add("entry $label has a Name that cannot be used as a folder name")
+        } elseif ($seenNames.ContainsKey($name.ToLowerInvariant())) {
+            $problems.Add("entry $label is listed more than once")
+        } else {
+            $seenNames[$name.ToLowerInvariant()] = $true
+        }
+        $lists = @{}
+        foreach ($field in 'OEM', 'Models') {
+            $values = @(@($item.$field) | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+            if ($values.Count -eq 0) { $problems.Add("entry $label has no $field ('*' means all)") }
+            $lists[$field] = [string[]]$values
+        }
+        $flags = @{}
+        foreach ($field in 'ReplaceSources', 'AllowPartialOverlap', 'NotifyOnNewer') {
+            $value = $false
+            $property = $item.PSObject.Properties[$field]
+            if ($null -ne $property -and $null -ne $property.Value) {
+                if ($property.Value -is [bool]) { $value = $property.Value } else { $problems.Add("entry $label has a $field that is not true or false") }
+            }
+            $flags[$field] = $value
+        }
+        $folder = "$($item.Folder)".Trim()
+        if (-not $folder) { $folder = $name }
+        $entries.Add([pscustomobject]@{
+            Name                = $name
+            Folder              = $folder
+            OEM                 = $lists['OEM']
+            Models              = $lists['Models']
+            ReplaceSources      = $flags['ReplaceSources']
+            AllowPartialOverlap = $flags['AllowPartialOverlap']
+            NotifyOnNewer       = $flags['NotifyOnNewer']
+            Reason              = "$($item.Reason)".Trim()
+        })
+    }
+    if ($problems.Count -gt 0) {
+        throw "DriverOverrides.json is not valid ($Path): $($problems -join '; ')"
+    }
+    return $entries.ToArray()
+}
+
+function Select-DATCustomDriverEntry {
+    <#
+    .SYNOPSIS
+        The custom driver entries that apply to one OEM and model. A name matches without regard
+        to case, and '*' in OEM or Models matches all.
+    #>
+    [CmdletBinding()]
+    param (
+        [AllowNull()][AllowEmptyCollection()][object[]]$Entries,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$OEM,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Model
+    )
+    $oemName = "$OEM".Trim()
+    $modelName = "$Model".Trim()
+    foreach ($entry in @($Entries)) {
+        if ($null -eq $entry) { continue }
+        $oemMatch = @($entry.OEM | Where-Object { $_ -eq '*' -or "$_".Trim() -eq $oemName }).Count -gt 0
+        $modelMatch = @($entry.Models | Where-Object { $_ -eq '*' -or "$_".Trim() -eq $modelName }).Count -gt 0
+        if ($oemMatch -and $modelMatch) { $entry }
+    }
+}
+
+function Resolve-DATCustomDriverFolder {
+    <#
+    .SYNOPSIS
+        The full path of a custom driver entry's folder: an absolute Folder as it is, anything
+        else under Settings\CustomDrivers.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][string]$Folder,
+        [Parameter(Mandatory)][string]$SettingsDirectory
+    )
+    if ([System.IO.Path]::IsPathRooted($Folder)) { return $Folder }
+    return (Join-Path (Join-Path $SettingsDirectory 'CustomDrivers') $Folder)
+}
+
+function Get-DATInfHardwareId {
+    <#
+    .SYNOPSIS
+        The x64 hardware IDs an INF file installs on, with its name, version and date.
+    .DESCRIPTION
+        Follows the INF as Windows reads it: [Manufacturer] names the models sections, each with
+        its target decorations (NTamd64.10.0...), and every line of a models section is
+        description = install section, hardware ID, compatible IDs. Sections for other
+        architectures (NTx86, NTarm64) are skipped, and %strings% are expanded from [Strings].
+        Windows chooses a driver for a device by these IDs, so they say whether one driver covers
+        the devices of another. Plain string methods (IndexOf, Split) do the work, and a line is
+        scanned character by character only when a quote comes before its first ;, as INF files
+        such as Intel's graphics driver have tens of thousands of lines.
+    #>
+    [CmdletBinding()]
+    param ([Parameter(Mandatory)][string]$Path)
+
+    $sections = @{}
+    $current = $null
+    $lines = try { [IO.File]::ReadAllLines($Path) } catch { @() }
+    foreach ($raw in $lines) {
+        # A comment starts at a ; outside quotes: only a line with a quote before its first ; needs the scan
+        $line = $raw
+        $semi = $line.IndexOf(';')
+        if ($semi -ge 0) {
+            $quote = $line.IndexOf('"')
+            if ($quote -lt 0 -or $quote -gt $semi) {
+                $line = $line.Substring(0, $semi)
+            } else {
+                $inQuote = $false
+                for ($i = 0; $i -lt $line.Length; $i++) {
+                    if ($line[$i] -eq '"') { $inQuote = -not $inQuote }
+                    elseif ($line[$i] -eq ';' -and -not $inQuote) { $line = $line.Substring(0, $i); break }
+                }
+            }
+        }
+        $line = $line.Trim()
+        if ($line.Length -eq 0) { continue }
+        if ($line.Length -gt 2 -and $line[0] -eq '[' -and $line[$line.Length - 1] -eq ']') {
+            $current = $line.Substring(1, $line.Length - 2).Trim().ToLowerInvariant()
+            if (-not $sections.ContainsKey($current)) { $sections[$current] = [System.Collections.Generic.List[string]]::new() }
+            continue
+        }
+        if ($null -ne $current) { $sections[$current].Add($line) }
+    }
+    $strings = @{}
+    foreach ($name in @($sections.Keys | Where-Object { $_ -eq 'strings' -or $_ -like 'strings.*' } | Sort-Object { $_ -ne 'strings' })) {
+        foreach ($l in $sections[$name]) {
+            if ($l -match '^([^=]+?)\s*=\s*(.*)$') {
+                $key = $Matches[1].Trim().Trim('"').ToLowerInvariant()
+                if (-not $strings.ContainsKey($key)) { $strings[$key] = $Matches[2].Trim().Trim('"') }
+            }
+        }
+    }
+    $evaluator = [System.Text.RegularExpressions.MatchEvaluator] { param($m) $k = $m.Groups[1].Value.ToLowerInvariant(); if ($strings.ContainsKey($k)) { $strings[$k] } else { $m.Value } }
+    $percent = [regex]'%([^%]+)%'
+    $version = ''; $date = ''; $class = ''
+    foreach ($l in @($sections['version'])) {
+        if ($l -match '^Class\s*=\s*(.+)$') { $class = $Matches[1].Trim().Trim('"') }
+        if ($l -match '^DriverVer\s*=\s*(.+)$') {
+            $v = $Matches[1]; if ($v.IndexOf('%') -ge 0) { $v = $percent.Replace($v, $evaluator) }
+            $parts = @($v.Trim().Trim('"') -split ',' | ForEach-Object { $_.Trim() })
+            $date = $parts[0]; if ($parts.Count -gt 1) { $version = $parts[1] }
+        }
+    }
+    $ids = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($l in @($sections['manufacturer'])) {
+        if ($l -notmatch '=(.+)$') { continue }
+        $parts = @(foreach ($p in $Matches[1].Split(',')) {
+                if ($p.IndexOf('%') -ge 0) { $p = $percent.Replace($p, $evaluator) }
+                $p = $p.Trim().Trim('"'); if ($p) { $p }
+            })
+        if ($parts.Count -eq 0) { continue }
+        $models = @($parts[0])
+        foreach ($decoration in @($parts | Select-Object -Skip 1)) {
+            if ($decoration -match '^NT(amd64)?(\.|$)' -and $decoration -notmatch '^NT(x86|arm|arm64|ia64)') { $models += "$($parts[0]).$decoration" }
+        }
+        foreach ($m in $models) {
+            $section = $sections[$m.ToLowerInvariant()]
+            if ($null -eq $section) { continue }
+            foreach ($ml in $section) {
+                $eq = $ml.IndexOf('=')
+                if ($eq -lt 0 -or $eq -eq $ml.Length - 1) { continue }
+                $fields = $ml.Substring($eq + 1).Split(',')
+                for ($j = 1; $j -lt $fields.Length; $j++) {
+                    $id = $fields[$j]
+                    if ($id.IndexOf('%') -ge 0) { $id = $percent.Replace($id, $evaluator) }
+                    $id = $id.Trim().Trim('"')
+                    if ($id) { [void]$ids.Add($id.ToUpperInvariant()) }
+                }
+            }
+        }
+    }
+    [pscustomobject]@{ Inf = [IO.Path]::GetFileName($Path); Version = $version; Date = $date; Class = $class; HardwareIds = @($ids | Sort-Object) }
+}
+
+function Get-DATFolderInfHardwareId {
+    <#
+    .SYNOPSIS
+        Every INF file under a folder with its full path and x64 hardware IDs
+        (Get-DATInfHardwareId), leaving out the INF files under ExcludeFolder. Reads only.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$Folder,
+        [string]$ExcludeFolder
+    )
+    $excludePrefix = ''
+    if (-not [string]::IsNullOrEmpty($ExcludeFolder)) { $excludePrefix = $ExcludeFolder.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar }
+    foreach ($inf in @(Get-ChildItem -LiteralPath $Folder -Filter '*.inf' -Recurse -File -ErrorAction SilentlyContinue)) {
+        if ($excludePrefix -and $inf.FullName.StartsWith($excludePrefix, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+        $parsed = Get-DATInfHardwareId -Path $inf.FullName
+        [pscustomobject]@{ Path = $inf.FullName; Inf = $parsed.Inf; Class = $parsed.Class; Version = $parsed.Version; Date = $parsed.Date; HardwareIds = @($parsed.HardwareIds) }
+    }
+}
+
+function Get-DATSourceComponentPath {
+    <#
+    .SYNOPSIS
+        The folder that holds the whole driver a source INF file belongs to.
+    .DESCRIPTION
+        A Latest Drivers build stages every component (Dell DUP, HP SoftPaq, Lenovo package) in
+        its own folder directly under the root, so with -ComponentLayout the component is that
+        top folder. In a driver pack it is the folder the INF file is in. An INF file directly in
+        the root is its own component. Works on the paths only.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][string]$InfPath,
+        [Parameter(Mandatory)][string]$SourceRoot,
+        [switch]$ComponentLayout
+    )
+    $root = $SourceRoot.TrimEnd('\', '/')
+    $relative = $InfPath
+    if ($InfPath.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) { $relative = $InfPath.Substring($root.Length).TrimStart('\', '/') }
+    $segments = @($relative -split '[\\/]+' | Where-Object { $_ })
+    if ($segments.Count -le 1) { return $InfPath }
+    if ($ComponentLayout) { return ($root + [System.IO.Path]::DirectorySeparatorChar + $segments[0]) }
+    return $InfPath.Substring(0, $InfPath.Length - $segments[$segments.Count - 1].Length).TrimEnd('\', '/')
+}
+
+function Get-DATCustomDriverOverlap {
+    <#
+    .SYNOPSIS
+        The source components a custom driver folder replaces, and the hardware IDs that would be
+        left without a driver.
+    .DESCRIPTION
+        A source component is replaced when one of its INF files installs on a hardware ID the
+        custom folder also installs on. Returns one object per such component: Component (full
+        path), RelativePath, Infs (every source INF in it), MatchedHardwareIds and
+        UncoveredHardwareIds -- the IDs the component covers that neither the custom folder nor
+        CoveredHardwareIds (other custom folders, the sources that stay) cover. A component
+        with uncovered IDs is a partial overlap. Works on the lists handed in; reads nothing.
+    #>
+    [CmdletBinding()]
+    param (
+        [AllowNull()][AllowEmptyCollection()][string[]]$CustomHardwareIds,
+        [AllowNull()][AllowEmptyCollection()][object[]]$SourceInfs,
+        [Parameter(Mandatory)][string]$SourceRoot,
+        [switch]$ComponentLayout,
+        [AllowNull()][AllowEmptyCollection()][string[]]$CoveredHardwareIds
+    )
+    $custom = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($id in @($CustomHardwareIds)) { if ($id) { [void]$custom.Add($id) } }
+    $covered = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($id in @($CoveredHardwareIds)) { if ($id) { [void]$covered.Add($id) } }
+    if ($custom.Count -eq 0) { return }
+
+    # The components with a matching INF, outermost first: one inside another goes with it
+    $separator = [System.IO.Path]::DirectorySeparatorChar
+    $matched = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($inf in @($SourceInfs)) {
+        if ($null -eq $inf) { continue }
+        if (@($inf.HardwareIds | Where-Object { $custom.Contains($_) }).Count -gt 0) {
+            [void]$matched.Add((Get-DATSourceComponentPath -InfPath $inf.Path -SourceRoot $SourceRoot -ComponentLayout:$ComponentLayout))
+        }
+    }
+    $components = New-Object System.Collections.Generic.List[string]
+    foreach ($path in @($matched | Sort-Object { $_.Length }, { $_ })) {
+        $inside = $false
+        foreach ($kept in $components) { if ($path.StartsWith($kept + $separator, [System.StringComparison]::OrdinalIgnoreCase)) { $inside = $true; break } }
+        if (-not $inside) { $components.Add($path) }
+    }
+
+    $root = $SourceRoot.TrimEnd('\', '/')
+    foreach ($component in $components) {
+        $infs = @($SourceInfs | Where-Object { $null -ne $_ -and ($_.Path -eq $component -or $_.Path.StartsWith($component + $separator, [System.StringComparison]::OrdinalIgnoreCase)) })
+        $all = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($inf in $infs) { foreach ($id in @($inf.HardwareIds)) { if ($id) { [void]$all.Add($id) } } }
+        $relative = $component
+        if ($component.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase)) { $relative = $component.Substring($root.Length).TrimStart('\', '/') }
+        [pscustomobject]@{
+            Component            = $component
+            RelativePath         = $relative
+            Infs                 = $infs
+            MatchedHardwareIds   = @($all | Where-Object { $custom.Contains($_) } | Sort-Object)
+            UncoveredHardwareIds = @($all | Where-Object { -not $custom.Contains($_) -and -not $covered.Contains($_) } | Sort-Object)
+        }
+    }
+}
+
+function Get-DATCustomDriverHash {
+    <#
+    .SYNOPSIS
+        One SHA256 over a model's custom driver entries and the files in their folders.
+    .DESCRIPTION
+        Covers what decides the package content: each entry's Name, ReplaceSources and
+        AllowPartialOverlap, and every file in its folder (Path) by relative name, size and
+        SHA256 of the content. Order-independent. A changed, added or removed entry or file
+        gives another hash; Reason, NotifyOnNewer and the OEM and model lists do not, as they do
+        not change this model's package. Returns lowercase hex, or '' when there are no entries.
+        Reads only.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [AllowNull()][AllowEmptyCollection()][object[]]$Entries
+    )
+    $valid = @(@($Entries) | Where-Object { $null -ne $_ })
+    if ($valid.Count -eq 0) { return '' }
+    $blocks = New-Object System.Collections.Generic.List[string]
+    foreach ($entry in $valid) {
+        $lines = New-Object System.Collections.Generic.List[string]
+        $folder = "$($entry.Path)"
+        if ([string]::IsNullOrEmpty($folder) -or -not (Test-Path -LiteralPath $folder -PathType Container)) {
+            $lines.Add('folder|missing')
+        } else {
+            $root = (Get-Item -LiteralPath $folder).FullName.TrimEnd('\', '/')
+            foreach ($file in @(Get-ChildItem -LiteralPath $folder -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+                $relative = ($file.FullName.Substring($root.Length).TrimStart('\', '/') -replace '\\', '/').ToLowerInvariant()
+                $fileHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                $lines.Add("file|$relative|$($file.Length)|$fileHash")
+            }
+        }
+        $sortedLines = $lines.ToArray()
+        [Array]::Sort($sortedLines, [System.StringComparer]::Ordinal)
+        $header = "entry|$("$($entry.Name)".Trim().ToLowerInvariant())|replace=$([int][bool]$entry.ReplaceSources)|partial=$([int][bool]$entry.AllowPartialOverlap)"
+        $blocks.Add((@($header) + $sortedLines) -join "`n")
+    }
+    $sortedBlocks = $blocks.ToArray()
+    [Array]::Sort($sortedBlocks, [System.StringComparer]::Ordinal)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes(($sortedBlocks -join "`n"))
+        return [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Test-DATCustomDriverHashChanged {
+    <#
+    .SYNOPSIS
+        True when a Latest Drivers manifest entry was built with other custom drivers than the
+        model has now (customDriverHash against Get-DATCustomDriverHash). An entry without the
+        field and a model without custom drivers are the same: nothing changed.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [AllowNull()][object]$Entry,
+        [AllowNull()][AllowEmptyString()][string]$CurrentHash
+    )
+    if ($null -eq $Entry) { return $false }
+    return ("$($Entry.customDriverHash)" -ne "$CurrentHash")
+}
+
+function Get-DATModelCustomDriver {
+    <#
+    .SYNOPSIS
+        The persistent custom driver entries for an OEM and model, each with the full path of
+        its folder (Path), checked and ready to be added to the package.
+    .DESCRIPTION
+        Reads Settings\DriverOverrides.json. Without the file, or without an entry for the
+        model, nothing is returned and the build is as it always was. A file that is not valid,
+        a folder that is missing, a folder without an INF file and a folder whose INF files have
+        no x64 hardware IDs stop the model with an error that names the entry: a driver that was
+        asked for is never left out silently.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$OEM,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Model
+    )
+    $overridesPath = Get-DATDriverOverridesPath
+    if (-not (Test-Path -LiteralPath $overridesPath -PathType Leaf)) { return }
+    $problem = ''
+    $selected = @()
+    try {
+        $selected = @(Select-DATCustomDriverEntry -Entries @(Get-DATDriverOverrides -Path $overridesPath) -OEM $OEM -Model $Model)
+    } catch {
+        $problem = "$($_.Exception.Message)"
+    }
+    $resolved = New-Object System.Collections.Generic.List[object]
+    if (-not $problem) {
+        $settingsDir = Get-DATSettingsDirectory
+        foreach ($entry in $selected) {
+            $path = Resolve-DATCustomDriverFolder -Folder $entry.Folder -SettingsDirectory $settingsDir
+            if (-not (Test-Path -LiteralPath $path -PathType Container)) {
+                $problem = "Custom driver '$($entry.Name)' for $OEM ${Model}: the folder $path does not exist"; break
+            }
+            $infs = @(Get-DATFolderInfHardwareId -Folder $path)
+            if ($infs.Count -eq 0) {
+                $problem = "Custom driver '$($entry.Name)' for $OEM ${Model}: the folder $path has no .inf file. Extract the driver to its INF form first"; break
+            }
+            if (@($infs | ForEach-Object { $_.HardwareIds }).Count -eq 0) {
+                $problem = "Custom driver '$($entry.Name)' for $OEM ${Model}: the .inf files in $path list no x64 hardware IDs"; break
+            }
+            if (@(Get-ChildItem -LiteralPath $path -Filter '*.cat' -Recurse -File -ErrorAction SilentlyContinue).Count -eq 0) {
+                Write-DATLogEntry -Value "[$OEM] [Warning] - Custom driver '$($entry.Name)': no catalog (.cat) file in $path -- Windows does not install an unsigned driver" -Severity 2
+            }
+            $resolved.Add([pscustomobject]@{
+                Name                = $entry.Name
+                Path                = $path
+                ReplaceSources      = $entry.ReplaceSources
+                AllowPartialOverlap = $entry.AllowPartialOverlap
+                NotifyOnNewer       = $entry.NotifyOnNewer
+                Reason              = $entry.Reason
+                Infs                = $infs
+            })
+        }
+    }
+    if ($problem) {
+        Write-DATLogEntry -Value "[Error] - $problem" -Severity 3 -UpdateUI
+        Set-DATRegistryValue -Name "RunningState" -Value "Error" -Type String
+        Set-DATRegistryValue -Name "RunningMessage" -Value "$problem" -Type String
+        throw $problem
+    }
+    return $resolved.ToArray()
+}
+
+function Get-DATModelCustomDriverHash {
+    <#
+    .SYNOPSIS
+        The custom driver hash of an OEM and model as Settings\DriverOverrides.json and the
+        folders are now (Get-DATModelCustomDriver, Get-DATCustomDriverHash). '' without custom
+        drivers. Throws as Get-DATModelCustomDriver does, before anything is downloaded.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$OEM,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Model
+    )
+    $entries = @(Get-DATModelCustomDriver -OEM $OEM -Model $Model)
+    if ($entries.Count -eq 0) { return '' }
+    return (Get-DATCustomDriverHash -Entries $entries)
+}
+
+function Invoke-DATCustomDriverInjection {
+    <#
+    .SYNOPSIS
+        Adds a model's persistent custom drivers to the extracted driver folder, and removes the
+        source components they replace.
+    .DESCRIPTION
+        Each entry (Get-DATModelCustomDriver) is copied to CustomDrivers\<Name> in the driver
+        folder. An entry with ReplaceSources first removes the source components that install on
+        the same hardware IDs (Get-DATCustomDriverOverlap), so the custom driver is the one
+        Windows gets. When a removed component covers hardware IDs that nothing else in the
+        package covers, the IDs are logged and the build stops unless the entry has
+        AllowPartialOverlap. Everything is worked out before anything is removed. Returns what was
+        done for DATDriverManifest.json (customDrivers, removedForCustom, customDriverHash).
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$DriverFolder,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$OEM,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Model,
+        [Parameter(Mandatory)][object[]]$Entries,
+        [switch]$ComponentLayout
+    )
+    $driverRoot = (Get-Item -LiteralPath $DriverFolder).FullName.TrimEnd('\', '/')
+    $customRoot = Join-Path $driverRoot 'CustomDrivers'
+    $added = New-Object System.Collections.Generic.List[object]
+    $removed = New-Object System.Collections.Generic.List[object]
+    Set-DATRegistryValue -Name "RunningMessage" -Value "Injecting persistent custom drivers for $OEM $Model..." -Type String
+
+    # What the custom folders replace, worked out for every entry before anything is touched
+    $plans = New-Object System.Collections.Generic.List[object]
+    if (@($Entries | Where-Object { $_.ReplaceSources }).Count -gt 0) {
+        # The drivers of a single run (-CustomDriverPath) are already in CustomDrivers and stay
+        $sourceInfs = @(Get-DATFolderInfHardwareId -Folder $driverRoot -ExcludeFolder $customRoot)
+        $allCustomIds = @($Entries | ForEach-Object { $_.Infs } | ForEach-Object { $_.HardwareIds })
+        foreach ($entry in @($Entries | Where-Object { $_.ReplaceSources })) {
+            $entryIds = @($entry.Infs | ForEach-Object { $_.HardwareIds })
+            foreach ($overlap in @(Get-DATCustomDriverOverlap -CustomHardwareIds $entryIds -SourceInfs $sourceInfs -SourceRoot $driverRoot -ComponentLayout:$ComponentLayout)) {
+                $plans.Add([pscustomobject]@{ Entry = $entry; EntryIds = $entryIds; Component = $overlap.Component })
+            }
+        }
+        # Hardware IDs still covered after the removal: every custom folder and the sources that stay
+        $separator = [System.IO.Path]::DirectorySeparatorChar
+        $removedPaths = @($plans | ForEach-Object { $_.Component } | Select-Object -Unique)
+        $stayingIds = @($sourceInfs | Where-Object {
+                $infPath = $_.Path
+                @($removedPaths | Where-Object { $infPath -eq $_ -or $infPath.StartsWith($_ + $separator, [System.StringComparison]::OrdinalIgnoreCase) }).Count -eq 0
+            } | ForEach-Object { $_.HardwareIds })
+        $refused = New-Object System.Collections.Generic.List[string]
+        foreach ($entry in @($Entries | Where-Object { $_.ReplaceSources })) {
+            $entryPlans = @($plans | Where-Object { $_.Entry.Name -eq $entry.Name })
+            if ($entryPlans.Count -eq 0) {
+                Write-DATLogEntry -Value "[$OEM] Custom driver '$($entry.Name)': ReplaceSources is set, but no driver from the sources installs on the same hardware IDs -- nothing removed" -Severity 1
+                continue
+            }
+            $overlaps = @(Get-DATCustomDriverOverlap -CustomHardwareIds $entryPlans[0].EntryIds -SourceInfs $sourceInfs -SourceRoot $driverRoot `
+                    -ComponentLayout:$ComponentLayout -CoveredHardwareIds (@($allCustomIds) + @($stayingIds)))
+            foreach ($overlap in $overlaps) {
+                $uncovered = @($overlap.UncoveredHardwareIds)
+                if ($uncovered.Count -gt 0) {
+                    $sample = @($uncovered | Select-Object -First 20) -join ', '
+                    $more = if ($uncovered.Count -gt 20) { " (and $($uncovered.Count - 20) more, all in DATDriverManifest.json)" } else { '' }
+                    Write-DATLogEntry -Value "[$OEM] [Warning] - Custom driver '$($entry.Name)': the source component $($overlap.RelativePath) also installs on $($uncovered.Count) hardware ID(s) the custom driver does not cover, which are left without a driver: $sample$more" -Severity 2
+                    if (-not $entry.AllowPartialOverlap) { $refused.Add("'$($entry.Name)' ($($overlap.RelativePath): $($uncovered.Count) hardware ID(s))") }
+                }
+                $removed.Add([ordered]@{
+                    customDriver         = $entry.Name
+                    component            = ($overlap.RelativePath -replace '\\', '/')
+                    infs                 = @($overlap.Infs | ForEach-Object { [ordered]@{ inf = $_.Inf; class = $_.Class; version = $_.Version; date = $_.Date } })
+                    matchedHardwareIds   = @($overlap.MatchedHardwareIds).Count
+                    uncoveredHardwareIds = $uncovered
+                    fullPath             = $overlap.Component
+                })
+            }
+        }
+        if ($refused.Count -gt 0) {
+            $errorMsg = "Custom drivers for $OEM $Model only partly replace the drivers from the sources: $($refused -join '; '). The hardware IDs are in the log. Set AllowPartialOverlap on the entry in DriverOverrides.json when that is intended."
+            Write-DATLogEntry -Value "[Error] - $errorMsg" -Severity 3 -UpdateUI
+            Set-DATRegistryValue -Name "RunningState" -Value "Error" -Type String
+            Set-DATRegistryValue -Name "RunningMessage" -Value "$errorMsg" -Type String
+            throw $errorMsg
+        }
+        foreach ($item in $removed) {
+            $target = $item['fullPath']
+            $item.Remove('fullPath')
+            if (-not (Test-Path -LiteralPath $target)) { continue }
+            Write-DATLogEntry -Value "[$OEM] Custom driver '$($item['customDriver'])' replaces the source component $($item['component']) ($(@($item['infs']).Count) .inf file(s), $($item['matchedHardwareIds']) matching hardware ID(s)) -- removing it" -Severity 1
+            Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop
+        }
+    }
+
+    foreach ($entry in $Entries) {
+        $destination = Join-Path $customRoot $entry.Name
+        Write-DATLogEntry -Value "[$OEM] Injecting persistent custom driver '$($entry.Name)' from $($entry.Path) into $destination" -Severity 1
+        if (-not (Test-Path -LiteralPath $destination)) { New-Item -Path $destination -ItemType Directory -Force | Out-Null }
+        Copy-Item -Path (Join-Path $entry.Path '*') -Destination $destination -Recurse -Force -ErrorAction Stop
+        $sourceCount = @(Get-ChildItem -LiteralPath $entry.Path -Recurse -File -Force -ErrorAction SilentlyContinue).Count
+        $fileCount = @(Get-ChildItem -LiteralPath $destination -Recurse -File -Force -ErrorAction SilentlyContinue).Count
+        if ($fileCount -lt $sourceCount) {
+            throw "Custom driver '$($entry.Name)' for $OEM ${Model}: only $fileCount of $sourceCount files could be copied to $destination"
+        }
+        Write-DATLogEntry -Value "[$OEM] Persistent custom driver '$($entry.Name)' injected: $fileCount files ($(@($entry.Infs).Count) .inf files)" -Severity 1
+        $added.Add([ordered]@{
+            name                = $entry.Name
+            path                = "CustomDrivers/$($entry.Name)"
+            reason              = $entry.Reason
+            replaceSources      = [bool]$entry.ReplaceSources
+            allowPartialOverlap = [bool]$entry.AllowPartialOverlap
+            notifyOnNewer       = [bool]$entry.NotifyOnNewer
+            fileCount           = $fileCount
+            hardwareIdCount     = @($entry.Infs | ForEach-Object { $_.HardwareIds } | Select-Object -Unique).Count
+            infs                = @($entry.Infs | ForEach-Object { [ordered]@{ inf = $_.Inf; class = $_.Class; version = $_.Version; date = $_.Date } })
+        })
+    }
+
+    return [pscustomobject]@{
+        customDrivers    = $added.ToArray()
+        removedForCustom = $removed.ToArray()
+        customDriverHash = (Get-DATCustomDriverHash -Entries $Entries)
+    }
+}
+#endregion Persistent custom drivers
+
 function Invoke-DATDriverFilePackaging {
     param (
         [string]$FilePath,
@@ -3276,6 +3887,12 @@ function Invoke-DATDriverFilePackaging {
     $ModelPath = ConvertTo-DATSafePathSegment -Segment "$Model"
     $OSPath = ConvertTo-DATSafePathSegment -Segment "$OS"
 
+    # Persistent custom drivers of this model (Settings\DriverOverrides.json), added on every build,
+    # UI and headless. Read and checked before anything is extracted: a file that is not valid or a
+    # broken folder stops this model. Without the file the list is empty and nothing changes.
+    $persistentCustomDrivers = @()
+    if (-not $global:DATDriverPackExplorerRun) { $persistentCustomDrivers = @(Get-DATModelCustomDriver -OEM $OEM -Model $Model) }
+
     # Pause point (Build Progress window) before extraction, the step that needs the most temp
     # space -- a low-disk pause set during the download takes effect here, not after the model
     if (Wait-DATBuildPause -Checkpoint "extracting $OEM $Model") { throw "Build aborted while paused before extracting $OEM $Model" }
@@ -3292,6 +3909,7 @@ function Invoke-DATDriverFilePackaging {
         # Custom drivers are the admin's own files: scanned, never deleted
         $preScanKeep = @()
         if (-not [string]::IsNullOrEmpty($CustomDriverPath) -and (Test-Path -LiteralPath $CustomDriverPath -PathType Container)) { $preScanKeep += $CustomDriverPath }
+        $preScanKeep += @($persistentCustomDrivers | ForEach-Object { $_.Path })
         if ($preScanPaths.Count -gt 0 -or $preScanKeep.Count -gt 0) {
             $null = Invoke-DATDownloadDefenderScan -Paths $preScanPaths -ScanOnlyPaths $preScanKeep -OEM $OEM -Model $Model -OS $OS -Kind 'Driver' `
                 -CleanupPaths @((Join-Path $global:TempDirectory "Build\$OEMPath\$ModelPath")) -Append
@@ -3696,6 +4314,15 @@ function Invoke-DATDriverFilePackaging {
         Write-DATLogEntry -Value "[$OEM] Custom drivers injected: $customFileCount files ($customInfCount .inf files)" -Severity 1
     }
 
+    # Persistent custom drivers: added after the drivers of this run, replacing what the sources
+    # have for the same hardware IDs when the entry says so. A Latest Drivers build hands over its
+    # component list and stages each component in a folder of its own.
+    $persistentCustomResult = $null
+    if ($persistentCustomDrivers.Count -gt 0) {
+        $persistentCustomResult = Invoke-DATCustomDriverInjection -DriverFolder $DriverFolder -OEM $OEM -Model $Model `
+            -Entries $persistentCustomDrivers -ComponentLayout:(@($Components).Count -gt 0)
+    }
+
     # Security checks before anything is packaged: the CVE check of the extracted drivers, whose
     # outcome Start-DATModelProcessing reads to hold the package from distribution. The downloads
     # were scanned with Defender before extraction (above, or in the Latest Drivers build); extracted
@@ -3712,7 +4339,7 @@ function Invoke-DATDriverFilePackaging {
     # Embed a machine-readable manifest of the package contents (components + INF drivers) so it is
     # captured into the WIM / expanded package and can be read back externally without the tool.
     $null = New-DATDriverManifest -TargetFolder $DriverFolder -OEM $OEM -Model $Model -OS $OS `
-        -PackageVersion $PackageVersion -Components $Components
+        -PackageVersion $PackageVersion -Components $Components -CustomDrivers $persistentCustomResult
 
     # Submit the deterministic contents manifest to the telemetry API. This runs for every driver
     # package regardless of source (SCCM driver pack or individual driver pack) and platform, and
@@ -14808,7 +15435,12 @@ function Invoke-DATDellLatestDriverPackage {
     $manifestKeyEarly = Get-DATDellLatestManifestKey -Model $Model -OSVersion $WindowsVersion -Build $WindowsBuild -Architecture $Architecture
     $entryEarly = (Get-DATDellLatestManifest)[$manifestKeyEarly]
     $cadence = Get-DATLatestDriverCadence
-    if (-not $ForceRebuild -and $cadence -ne 'Off' -and $null -ne $entryEarly -and
+    # Persistent custom drivers (Settings\DriverOverrides.json): a changed, added or removed entry
+    # or folder builds a new package, whatever the cadence and the DUP set say. '' without any.
+    $customDriverHash = Get-DATModelCustomDriverHash -OEM $OEM -Model $Model
+    $customDriversChanged = Test-DATCustomDriverHashChanged -Entry $entryEarly -CurrentHash $customDriverHash
+    if ($customDriversChanged) { Write-DATLogEntry -Value "[Dell] Custom drivers for $Model changed since the last build -- rebuilding" -Severity 1 }
+    if (-not $ForceRebuild -and $cadence -ne 'Off' -and $null -ne $entryEarly -and -not $customDriversChanged -and
         -not (Test-DATLatestCadenceElapsed -LastActivity $entryEarly.lastChecked -Cadence $cadence)) {
         $present = Test-DATLatestPackagePresent -Entry $entryEarly -OEM $OEM -Model $Model -WindowsVersion $WindowsVersion `
             -WindowsBuild $WindowsBuild -RunningMode $RunningMode -PackageDestination $PackageDestination `
@@ -15003,6 +15635,7 @@ function Invoke-DATDellLatestDriverPackage {
     $manifest = Get-DATDellLatestManifest
     $entry = $manifest[$manifestKey]
     $listUnchanged = ($null -ne $entry) -and (-not [string]::IsNullOrEmpty($fingerprint)) -and ("$($entry.fingerprint)" -eq $fingerprint)
+    if ($customDriversChanged) { $listUnchanged = $false }
 
     if ($listUnchanged) {
         $packageStillExists = $true
@@ -15213,6 +15846,7 @@ function Invoke-DATDellLatestDriverPackage {
             intuneAppId        = if ($existingRef) { "$($existingRef.intuneAppId)" } else { '' }
             configMgrPackageId = if ($existingRef) { "$($existingRef.configMgrPackageId)" } else { '' }
         }
+        if ($customDriverHash) { $manifestSave[$manifestKey] | Add-Member -NotePropertyName customDriverHash -NotePropertyValue $customDriverHash -Force }
         [void](Save-DATDellLatestManifest -Manifest $manifestSave)
         if ($failedComponents -gt 0) {
             Write-DATLogEntry -Value "[Dell] Latest Drivers manifest updated for $Model (v$buildVersion, $($dellComponents.Count) components) -- recorded as incomplete ($failedComponents component(s) staged no drivers), so the update cadence is not started and the next run re-evaluates this model" -Severity 2
@@ -15395,7 +16029,12 @@ function Invoke-DATLenovoLatestDriverPackage {
     $manifest = Get-DATLenovoLatestManifest
     $entry = $manifest[$manifestKey]
     $cadence = Get-DATLatestDriverCadence
-    if (-not $ForceRebuild -and $cadence -ne 'Off' -and $null -ne $entry -and
+    # Persistent custom drivers (Settings\DriverOverrides.json): a changed, added or removed entry
+    # or folder builds a new package, whatever the cadence and the package set say. '' without any.
+    $customDriverHash = Get-DATModelCustomDriverHash -OEM $OEM -Model $Model
+    $customDriversChanged = Test-DATCustomDriverHashChanged -Entry $entry -CurrentHash $customDriverHash
+    if ($customDriversChanged) { Write-DATLogEntry -Value "[Lenovo] Custom drivers for $Model changed since the last build -- rebuilding" -Severity 1 }
+    if (-not $ForceRebuild -and $cadence -ne 'Off' -and $null -ne $entry -and -not $customDriversChanged -and
         -not (Test-DATLatestCadenceElapsed -LastActivity $entry.lastChecked -Cadence $cadence)) {
         $present = Test-DATLatestPackagePresent -Entry $entry -OEM $OEM -Model $Model -WindowsVersion $WindowsVersion `
             -WindowsBuild $WindowsBuild -RunningMode $RunningMode -PackageDestination $PackageDestination `
@@ -15523,6 +16162,7 @@ function Invoke-DATLenovoLatestDriverPackage {
     $identifiers = @($selected | ForEach-Object { "$($_.Id)|$($_.Version)" })
     $fingerprint = Get-DATLenovoPackageFingerprint -Identifiers $identifiers
     $listUnchanged = ($null -ne $entry) -and (-not [string]::IsNullOrEmpty($fingerprint)) -and ("$($entry.fingerprint)" -eq $fingerprint)
+    if ($customDriversChanged) { $listUnchanged = $false }
 
     if ($listUnchanged -and -not $ForceRebuild) {
         $present = Test-DATLatestPackagePresent -Entry $entry -OEM $OEM -Model $Model -WindowsVersion $WindowsVersion `
@@ -15684,6 +16324,7 @@ function Invoke-DATLenovoLatestDriverPackage {
             intuneAppId        = if ($existingRef) { "$($existingRef.intuneAppId)" } else { '' }
             configMgrPackageId = if ($existingRef) { "$($existingRef.configMgrPackageId)" } else { '' }
         }
+        if ($customDriverHash) { $manifestSave[$manifestKey] | Add-Member -NotePropertyName customDriverHash -NotePropertyValue $customDriverHash -Force }
         [void](Save-DATLenovoLatestManifest -Manifest $manifestSave)
         if ($failedPackages -gt 0) {
             Write-DATLogEntry -Value "[Lenovo] Latest Drivers manifest updated for $Model (v$buildVersion, $($lnvComponents.Count) packages) -- recorded as incomplete ($failedPackages package(s) staged no drivers), so the update cadence is not started and the next run re-evaluates this model" -Severity 2
@@ -16218,7 +16859,12 @@ function Invoke-DATOEMDownloadModule {
             $spCadenceKey = Get-DATHPSoftPaqManifestKey -Model $Model -OSVersion $WindowsVersion -Build $WindowsBuild -Architecture $Architecture
             $spCadenceEntry = (Get-DATHPSoftPaqManifest)[$spCadenceKey]
             $hpCadence = Get-DATLatestDriverCadence
-            if (-not $ForceRebuild -and $hpCadence -ne 'Off' -and $null -ne $spCadenceEntry -and
+            # Persistent custom drivers (Settings\DriverOverrides.json): a changed, added or removed entry
+            # or folder builds a new package, whatever the cadence and the SoftPaq list say. '' without any.
+            $customDriverHash = Get-DATModelCustomDriverHash -OEM $OEM -Model $Model
+            $customDriversChanged = Test-DATCustomDriverHashChanged -Entry $spCadenceEntry -CurrentHash $customDriverHash
+            if ($customDriversChanged) { Write-DATLogEntry -Value "[HP] Custom drivers for $Model changed since the last build -- rebuilding" -Severity 1 }
+            if (-not $ForceRebuild -and $hpCadence -ne 'Off' -and $null -ne $spCadenceEntry -and -not $customDriversChanged -and
                 -not (Test-DATLatestCadenceElapsed -LastActivity $spCadenceEntry.lastChecked -Cadence $hpCadence)) {
                 $present = Test-DATLatestPackagePresent -Entry $spCadenceEntry -OEM 'HP' -Model $Model -WindowsVersion $WindowsVersion `
                     -WindowsBuild $WindowsBuild -RunningMode $RunningMode -PackageDestination $PackageDestination `
@@ -16354,6 +17000,7 @@ New-HPDriverPack -Platform "$PlatformID" -Os "$HPOS" -OSVer "$WindowsBuild" -For
             $spManifest    = Get-DATHPSoftPaqManifest
             $spEntry       = $spManifest[$spManifestKey]
             $spListUnchanged = ($null -ne $spEntry) -and (-not [string]::IsNullOrEmpty($spFingerprint)) -and ("$($spEntry.fingerprint)" -eq $spFingerprint)
+            if ($customDriversChanged) { $spListUnchanged = $false }
 
             if ($spListUnchanged) {
                 # Verify the previously built package still exists before skipping. For on-disk
@@ -16884,6 +17531,7 @@ New-HPDriverPack -Platform "$PlatformID" -Os "$HPOS" -OSVer "$WindowsBuild" -For
                     intuneAppId          = if ($existingRef) { "$($existingRef.intuneAppId)" } else { '' }
                     configMgrPackageId   = if ($existingRef) { "$($existingRef.configMgrPackageId)" } else { '' }
                 }
+                if ($customDriverHash) { $spManifestSave[$spManifestKey] | Add-Member -NotePropertyName customDriverHash -NotePropertyValue $customDriverHash -Force }
                 [void](Save-DATHPSoftPaqManifest -Manifest $spManifestSave)
                 Write-DATLogEntry -Value "[HP] SoftPaq manifest updated for $Model (v$spBuildVersion, $($SoftPaqIDs.Count) SoftPaqs)" -Severity 1
             } catch {
