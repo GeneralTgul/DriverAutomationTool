@@ -19,7 +19,8 @@ $psm1 = Join-Path (Join-Path (Join-Path (Join-Path (Split-Path $PSScriptRoot -Pa
 $real = @('Invoke-DATDriverFilePackaging', 'New-DATDriverManifest', 'ConvertTo-DATSafePathSegment', 'Sort-DATCanonicalObjects', 'Get-DATSettingsDirectory',
     'Get-DATDriverOverridesPath', 'Get-DATDriverOverrides', 'Select-DATCustomDriverEntry', 'Resolve-DATCustomDriverFolder', 'Get-DATInfHardwareId',
     'Get-DATFolderInfHardwareId', 'Get-DATSourceComponentPath', 'Get-DATCustomDriverOverlap', 'Get-DATCustomDriverHash', 'Test-DATCustomDriverHashChanged',
-    'Get-DATModelCustomDriver', 'Get-DATModelCustomDriverHash', 'Invoke-DATCustomDriverInjection')
+    'Get-DATModelCustomDriver', 'Get-DATModelCustomDriverHash', 'Invoke-DATCustomDriverInjection',
+    'Get-DATDriverExcludeRule', 'Get-DATInfProvider', 'Test-DATDriverExcludeMatch', 'Get-DATModelExcludeRule', 'Invoke-DATDriverExclusion')
 function Get-ModuleFunctions([string]$Path) {
     $tree = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $Path), [ref]$null, [ref]$null)
     $found = @{}
