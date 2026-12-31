@@ -9841,7 +9841,7 @@
                                                         <DataGridTextColumn Header="OEM" Width="90" Binding="{Binding OEMText}"/>
                                                         <DataGridTextColumn Header="Models" Width="2*" MinWidth="140" Binding="{Binding ModelsText}"/>
                                                         <DataGridTextColumn Header="Folder" Width="2*" MinWidth="140" Binding="{Binding FolderPath}"/>
-                                                        <DataGridTextColumn Header="In Folder" Width="110" Binding="{Binding FolderStatus}"/>
+                                                        <DataGridTextColumn Header="In Folder" Width="130" Binding="{Binding FolderStatus}"/>
                                                         <DataGridTextColumn Header="Replace Sources" Width="115" Binding="{Binding ReplaceSourcesText}"/>
                                                         <DataGridTextColumn Header="Notify On Newer" Width="115" Binding="{Binding NotifyOnNewerText}"/>
                                                         <DataGridTextColumn Header="Reason" Width="*" MinWidth="100" Binding="{Binding Reason}"/>
