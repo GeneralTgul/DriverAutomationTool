@@ -4387,13 +4387,18 @@ function Select-DATExcludedDownload {
         same rules. Anything else is downloaded, extracted and removed in the packaging step.
         Returns one object per download to leave out: FileName, and Item for
         DATDriverManifest.json (as Invoke-DATDriverExclusion lists it, with downloaded = false).
+        StagingNames gives the staging folder of a file where it is not made from the file name
+        (an HP SoftPaq is staged under its number), and DisplayNames the title of a download whose
+        file name says nothing (SP143321.exe): a NamePattern is tried against the title as well.
         Works on the values handed in; reads nothing.
     #>
     [CmdletBinding()]
     param (
         [AllowNull()][AllowEmptyCollection()][object[]]$Rules,
         [AllowNull()][AllowEmptyCollection()][object[]]$RememberedItems,
-        [AllowNull()][AllowEmptyCollection()][string[]]$FileNames
+        [AllowNull()][AllowEmptyCollection()][string[]]$FileNames,
+        [AllowNull()][hashtable]$StagingNames,
+        [AllowNull()][hashtable]$DisplayNames
     )
     $remembered = @{}
     foreach ($item in @($RememberedItems)) {
@@ -4402,7 +4407,8 @@ function Select-DATExcludedDownload {
     $byName = @(@($Rules) | Where-Object { $null -ne $_ -and "$($_.NamePattern)".EndsWith('*') -and -not ("$($_.Class)" -or "$($_.Provider)" -or "$($_.HardwareId)") })
     foreach ($file in @($FileNames)) {
         if ([string]::IsNullOrEmpty($file)) { continue }
-        $stage = Get-DATLatestStagingName -FileName $file
+        $stage = if ($null -ne $StagingNames -and $StagingNames.ContainsKey($file)) { "$($StagingNames[$file])" } else { Get-DATLatestStagingName -FileName $file }
+        $title = if ($null -ne $DisplayNames -and $DisplayNames.ContainsKey($file)) { "$($DisplayNames[$file])" } else { '' }
         $found = $null
         $last = $remembered[$stage.ToLowerInvariant()]
         if ($null -ne $last) {
@@ -4417,7 +4423,7 @@ function Select-DATExcludedDownload {
             }
         } else {
             foreach ($rule in $byName) {
-                if ("$stage/" -like ("$($rule.NamePattern)" -replace '\\', '/')) {
+                if ("$stage/" -like ("$($rule.NamePattern)" -replace '\\', '/') -or ($title -and $title -like "$($rule.NamePattern)")) {
                     $found = [ordered]@{ rule = $rule.Name; reason = $rule.Reason; brokenVersion = $rule.BrokenVersion; component = $stage; infs = @(); newerVersion = ''; downloaded = $false }
                     break
                 }
@@ -4443,15 +4449,18 @@ function Get-DATExcludedDownload {
         [Parameter(Mandatory)][AllowEmptyString()][string]$Model,
         [AllowNull()][object]$Entry,
         [AllowNull()][AllowEmptyString()][string]$CurrentHash,
-        [AllowNull()][AllowEmptyCollection()][string[]]$FileNames
+        [AllowNull()][AllowEmptyCollection()][string[]]$FileNames,
+        [AllowNull()][hashtable]$StagingNames,
+        [AllowNull()][hashtable]$DisplayNames
     )
     $rules = @(Get-DATModelExcludeRule -OEM $OEM -Model $Model)
     if ($rules.Count -eq 0) { return }
     $rememberedItems = @()
     if ($null -ne $Entry -and "$CurrentHash" -and "$($Entry.customDriverHash)" -eq "$CurrentHash") { $rememberedItems = @($Entry.excludedDrivers) }
-    foreach ($skip in @(Select-DATExcludedDownload -Rules $rules -RememberedItems $rememberedItems -FileNames $FileNames)) {
+    foreach ($skip in @(Select-DATExcludedDownload -Rules $rules -RememberedItems $rememberedItems -FileNames $FileNames -StagingNames $StagingNames -DisplayNames $DisplayNames)) {
         $why = if (@($skip.Item['infs']).Count -gt 0) { 'removed it from the last build, and nothing has changed since' } else { 'matches its name' }
-        Write-DATLogEntry -Value "[$OEM] Exclude rule '$($skip.Item['rule'])' ($($skip.Item['reason'])) $why -- not downloading $($skip.FileName)" -Severity 1
+        $title = if ($null -ne $DisplayNames -and $DisplayNames.ContainsKey($skip.FileName)) { " ($($DisplayNames[$skip.FileName]))" } else { '' }
+        Write-DATLogEntry -Value "[$OEM] Exclude rule '$($skip.Item['rule'])' ($($skip.Item['reason'])) $why -- not downloading $($skip.FileName)$title" -Severity 1
         $skip
     }
 }
@@ -17868,6 +17877,29 @@ New-HPDriverPack -Platform "$PlatformID" -Os "$HPOS" -OSVer "$WindowsBuild" -For
             # unchanged (e.g. a forced rebuild of the same set), otherwise assign a fresh one.
             $spBuildVersion = if ($spListUnchanged) { "$($spEntry.version)" } else { (Get-Date -Format 'ddMMyyyy') }
 
+            # Exclude rules (Settings\DriverOverrides.json): a SoftPaq that a rule is certain to match is not
+            # downloaded. It is a settled outcome: the fingerprint above and the manifest below keep the whole
+            # list, so the next build compares the same SoftPaqs. A SoftPaq is staged under its number, and its
+            # file name says nothing, so a rule on the name is tried against the title HP lists it with.
+            $hpDiscoveredSoftPaqIDs = @($SoftPaqIDs)
+            $hpExcludedDownloads = @()
+            $global:DATExcludedDriversResult = @()
+            if (-not $global:DATDriverPackExplorerRun) {
+                $hpStagingNames = @{}; $hpDisplayNames = @{}
+                foreach ($spId in $SoftPaqIDs) {
+                    $hpStagingNames["SP$spId.exe"] = "$spId"
+                    if ($spNameMap.ContainsKey($spId)) { $hpDisplayNames["SP$spId.exe"] = "$($spNameMap[$spId])" }
+                }
+                $hpExcludedDownloads = @(Get-DATExcludedDownload -OEM $OEM -Model $Model -Entry $spEntry -CurrentHash $customDriverHash `
+                        -FileNames @($SoftPaqIDs | ForEach-Object { "SP$_.exe" }) -StagingNames $hpStagingNames -DisplayNames $hpDisplayNames)
+            }
+            if ($hpExcludedDownloads.Count -gt 0) {
+                $hpExcludedFiles = @($hpExcludedDownloads | ForEach-Object { $_.FileName })
+                $SoftPaqIDs = @($SoftPaqIDs | Where-Object { $hpExcludedFiles -notcontains "SP$_.exe" })
+                $global:DATExcludedDriversResult = @($hpExcludedDownloads | ForEach-Object { $_.Item })
+                if ($SoftPaqIDs.Count -eq 0) { throw "Every SoftPaq for $Model is kept out by an exclude rule -- there is nothing to build" }
+            }
+
             $totalSoftPaqs = $SoftPaqIDs.Count
             # Report the extra individual driver downloads (N SoftPaqs, not one pack) so the
             # "Downloads Required" tile counts them: base estimate already counts 1 driver.
@@ -18286,7 +18318,8 @@ New-HPDriverPack -Platform "$PlatformID" -Os "$HPOS" -OSVer "$WindowsBuild" -For
                 $null = Invoke-DATDriverFilePackaging -FilePath $HPStagingDir -OEM $OEM -Model $Model `
                     -OS "$WindowsVersion $WindowsBuild" -Destination $packageDest -Platform $packagingPlatform `
                     -CustomDriverPath $CustomDriverPath -DownloadOnlyExtractDestination $DownloadDestination `
-                    -PackageVersion $spBuildVersion -Components $hpComponents.ToArray()
+                    -PackageVersion $spBuildVersion -Components $hpComponents.ToArray() `
+                    -ExcludedDownloads @($hpExcludedDownloads | ForEach-Object { $_.Item })
             }
             # Where Start-DATModelProcessing finds this build's drivers (see Test-DATDownloadOnlyResult)
             if ($RunningMode -eq 'Download Only') {
@@ -18297,6 +18330,8 @@ New-HPDriverPack -Platform "$PlatformID" -Os "$HPOS" -OSVer "$WindowsBuild" -For
             Write-DATLogEntry -Value "[HP] Driver package process completed successfully" -Severity 1 -UpdateUI
 
             # Persist the SoftPaq manifest so an unchanged list skips rebuild next time.
+            # The SoftPaqs left out for an exclude rule count as built: the entry lists what HP listed
+            $SoftPaqIDs = @($hpDiscoveredSoftPaqIDs)
             try {
                 $spManifestSave = Get-DATHPSoftPaqManifest
                 $existingRef = $spManifestSave[$spManifestKey]
@@ -18311,6 +18346,7 @@ New-HPDriverPack -Platform "$PlatformID" -Os "$HPOS" -OSVer "$WindowsBuild" -For
                     intuneAppId          = if ($existingRef) { "$($existingRef.intuneAppId)" } else { '' }
                     configMgrPackageId   = if ($existingRef) { "$($existingRef.configMgrPackageId)" } else { '' }
                 }
+                if (@($global:DATExcludedDriversResult).Count -gt 0) { $spManifestSave[$spManifestKey] | Add-Member -NotePropertyName excludedDrivers -NotePropertyValue @($global:DATExcludedDriversResult) -Force }
                 if ($customDriverHash) { $spManifestSave[$spManifestKey] | Add-Member -NotePropertyName customDriverHash -NotePropertyValue $customDriverHash -Force }
                 [void](Save-DATHPSoftPaqManifest -Manifest $spManifestSave)
                 Write-DATLogEntry -Value "[HP] SoftPaq manifest updated for $Model (v$spBuildVersion, $($SoftPaqIDs.Count) SoftPaqs)" -Severity 1
