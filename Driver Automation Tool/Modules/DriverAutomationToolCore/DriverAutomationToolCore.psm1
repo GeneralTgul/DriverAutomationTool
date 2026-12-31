@@ -3890,11 +3890,11 @@ function Get-DATDriverPackRevisionMessage {
     )
     if ($null -eq $Resolution -or [int]$Resolution.Revision -le 0) { return '' }
     $why = switch ("$($Resolution.Reason)") {
-        'First'     { "has custom drivers, so it is not the OEM's package" }
-        'Changed'   { "has other custom drivers than the last package of v$($Resolution.BaseVersion)" }
-        'Removed'   { "no longer has custom drivers, and the last package of v$($Resolution.BaseVersion) had them" }
-        'Unknown'   { "follows a published revision that was built from custom drivers this installation has no record of" }
-        default     { "has the same custom drivers as the last package" }
+        'First'     { "has custom drivers or exclude rules, so it is not the OEM's package" }
+        'Changed'   { "has other custom drivers or exclude rules than the last package of v$($Resolution.BaseVersion)" }
+        'Removed'   { "no longer has custom drivers or exclude rules, and the last package of v$($Resolution.BaseVersion) had them" }
+        'Unknown'   { "follows a published revision that was built from custom drivers or exclude rules this installation has no record of" }
+        default     { "has the same custom drivers and exclude rules as the last package" }
     }
     return "Driver pack v$($Resolution.BaseVersion) for $($Resolution.Label) $why -- package version $($Resolution.Version)"
 }

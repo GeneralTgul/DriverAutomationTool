@@ -21,7 +21,8 @@ $real = @('Invoke-DATOEMDownloadModule', 'Test-DATCatalogVersionOlder', 'Resolve
     'Resolve-DATCustomDriverFolder', 'Get-DATInfHardwareId', 'Get-DATFolderInfHardwareId', 'Get-DATCustomDriverHash', 'Get-DATModelCustomDriver',
     'Get-DATModelCustomDriverHash', 'Get-DATDriverPackRevisionPath', 'Get-DATDriverPackRevisionKey', 'Get-DATDriverPackRevisionState',
     'Split-DATDriverPackRevision', 'Resolve-DATDriverPackRevision', 'Get-DATDriverPackVersion', 'Get-DATDriverPackRevisionMessage',
-    'Save-DATDriverPackRevision', 'Test-DATDriverPackBuild')
+    'Save-DATDriverPackRevision', 'Test-DATDriverPackBuild',
+    'Get-DATDriverExcludeRule', 'Get-DATInfProvider', 'Test-DATDriverExcludeMatch', 'Get-DATModelExcludeRule')
 function Get-ModuleFunctions([string]$Path) {
     $tree = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $Path), [ref]$null, [ref]$null)
     $found = @{}
@@ -163,7 +164,7 @@ Assert-That ($other.Version -eq 'A07' -and (Save-DATDriverPackRevision -Resoluti
 Set-Overrides $entryFor5440
 $first = & $get 'A07'
 Assert-That ($first.Version -eq 'A07.01' -and $first.CustomDriverHash -match '^[0-9a-f]{64}$') 'with a custom driver folder the version is A07.01'
-Assert-That ((Get-DATDriverPackRevisionMessage -Resolution $first) -eq "Driver pack vA07 for Dell Latitude 5440 has custom drivers, so it is not the OEM's package -- package version A07.01") 'and the log line says why'
+Assert-That ((Get-DATDriverPackRevisionMessage -Resolution $first) -eq "Driver pack vA07 for Dell Latitude 5440 has custom drivers or exclude rules, so it is not the OEM's package -- package version A07.01") 'and the log line says why'
 Assert-That ((& $get 'A07').Version -eq 'A07.01' -and -not (Test-Path -LiteralPath $stateFile)) 'asking does not write: a build that is not packaged leaves no record'
 Assert-That ((Save-DATDriverPackRevision -Resolution $first) -and (Test-Path -LiteralPath $stateFile)) 'a packaged build is recorded'
 $saved = (Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json).'Dell|Latitude 5440|Windows 11|26H2|x64'
@@ -249,7 +250,7 @@ if ($BaselineModule) {
 Set-Overrides $entryFor5440
 $build1 = Invoke-TestBuild
 Assert-That ($build1.Returned -eq 'A07.01' -and $build1.Packaged[0].PackageVersion -eq 'A07.01') 'with a custom driver folder: the package and the returned version are A07.01'
-Assert-That (@($build1.Log | Where-Object { $_ -eq "1 [Dell] Driver pack vA07 for Dell Latitude 5440 has custom drivers, so it is not the OEM's package -- package version A07.01" }).Count -eq 1) 'the log says why'
+Assert-That (@($build1.Log | Where-Object { $_ -eq "1 [Dell] Driver pack vA07 for Dell Latitude 5440 has custom drivers or exclude rules, so it is not the OEM's package -- package version A07.01" }).Count -eq 1) 'the log says why'
 Assert-That (((Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json).'Dell|Latitude 5440|Windows 11|26H2|x64').version -eq 'A07.01') 'the build is recorded after the packaging step'
 $build2 = Invoke-TestBuild
 Assert-That ($build2.Returned -eq 'A07.01' -and $build2.Packaged[0].PackageVersion -eq 'A07.01') 'the same folder again (a forced rebuild): A07.01 again'
