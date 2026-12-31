@@ -1099,10 +1099,10 @@ function global:Write-DATLogEntry {
         $LogFileSize = (Get-Item -Path $script:LogFilePath).Length
         if ($LogFileSize -ge $logMaxSizeBytes) {
             try {
-                $ArchiveName = "$($LogFileName.TrimEnd('.log'))_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+                $ArchiveName = "$([System.IO.Path]::GetFileNameWithoutExtension($LogFileName))_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
                 $ArchivePath = Join-Path -Path $global:LogDirectory -ChildPath $ArchiveName
                 Move-Item -Path $script:LogFilePath -Destination $ArchivePath -Force
-                Get-ChildItem -Path $global:LogDirectory -Filter "$($LogFileName.TrimEnd('.log'))_*.log" |
+                Get-ChildItem -Path $global:LogDirectory -Filter "$([System.IO.Path]::GetFileNameWithoutExtension($LogFileName))_*.log" |
                     Sort-Object LastWriteTime -Descending | Select-Object -Skip 5 | Remove-Item -Force
             } catch {
                 Write-Warning "Log rotation failed: $($_.Exception.Message)"
