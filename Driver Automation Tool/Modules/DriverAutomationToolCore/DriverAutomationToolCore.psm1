@@ -16751,7 +16751,7 @@ function ConvertTo-DATDellReportRow {
         and the driver pack with the same five columns each (Id, Version, ReleaseDate, Type, Importance),
         the hardware ID counts, and Note last. Change, Previous_Id and Previous_Version come after
         Included_File: what changed since the previous build of the model (Add-DATDellReportChange),
-        empty when there is none. Every release date is
+        empty when there is none or the run built no package. Every release date is
         given as yyyy-MM-dd. FileKey is internal and left out. A row without Result, such as a row
         of the hardware ID report, has its own columns and is passed on as it is.
     #>
@@ -17223,7 +17223,8 @@ function ConvertTo-DATDellReportHtml {
     }
 
     # What changed since the previous build: the counts, the categories of each kind and the removed drivers
-    $changeHtml = '<p class="info">No earlier build of this model to compare with, so the rows have no change marks.</p>'
+    $changeHtml = if ($Change) { '<p class="info">No earlier build of this model to compare with, so the rows have no change marks.</p>' }
+        else { '<p class="info">What changed since the previous build is worked out when the package is built, and this run built nothing.</p>' }
     $changeFilter = ''
     if ($compared) {
         $kinds = @($Change.Counts.Keys | Where-Object { $_ -ne 'Unchanged' -and $Change.Counts[$_] -gt 0 })
@@ -17641,13 +17642,10 @@ function Invoke-DATDellLatestDriverPackage {
         $selected = @($merge.Selected | Sort-Object Category, Name)
         Write-DATLogEntry -Value "[Dell] Support page source: $($selected.Count) driver component(s) after merging Dell's support page ($($supportList.ProductCode)) into the DCU selection" -Severity 1
         foreach ($note in @($merge.Notes)) { Write-DATLogEntry -Value "[Dell Support] $note" -Severity 1 }
-        # What changed since the previous build of this model, from that build's report
-        $reportChange = Add-DATDellReportChange -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion
-        if ($reportChange.HasPrevious) { Write-DATLogEntry -Value "[Dell] Against the previous build ($($reportChange.PreviousPath)): $($reportChange.Summary)" -Severity 1 }
-        $reportPath = Export-DATDellDriverSourceReport -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion -Change $reportChange
+        $reportPath = Export-DATDellDriverSourceReport -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion
         if ($reportPath) {
             Write-DATLogEntry -Value "[Dell] Driver source report (DCU against the support page): $reportPath" -Severity 1 -UpdateUI
-            $htmlPath = Export-DATDellDriverSourceHtml -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion -Notes @($merge.Notes) -CsvPath $reportPath -Change $reportChange
+            $htmlPath = Export-DATDellDriverSourceHtml -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion -Notes @($merge.Notes) -CsvPath $reportPath
             if ($htmlPath) { Write-DATLogEntry -Value "[Dell] The same report as a web page: $htmlPath" -Severity 1 }
         }
     }
@@ -17900,8 +17898,11 @@ function Invoke-DATDellLatestDriverPackage {
         try {
             $hw = Add-DATDellReportHardwareId -Rows $merge.Rows -DriverPack @(if ($packContent) { $packContent.Drivers }) -Components $reportComponents -SystemIds $systemSKUs
             foreach ($note in @($hw.Notes)) { Write-DATLogEntry -Value "[Dell Support] $note" -Severity $(if ($note -like '`[Warning`]*') { 2 } else { 1 }) }
-            # The extraction changed rows (an application left out, a driver taken from the pack), so the changes are worked out again
+            # What changed since the previous build of this model, from that build's report. Only now are the
+            # rows what the package got: the extraction leaves applications out and takes drivers from the pack,
+            # so the rows before it cannot be compared with a report written after it
             $reportChange = Add-DATDellReportChange -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion -ExcludePath $reportPath
+            if ($reportChange.HasPrevious) { Write-DATLogEntry -Value "[Dell] Against the previous build ($($reportChange.PreviousPath)): $($reportChange.Summary)" -Severity 1 }
             $null = Export-DATDellDriverSourceReport -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion -Path $reportPath -Change $reportChange
             $idReportPath = $reportPath -replace '\.csv$', '_HardwareIds.csv'
             $null = Export-DATDellDriverSourceReport -Rows $hw.HardwareIdRows -Model $Model -WindowsVersion $WindowsVersion -Path $idReportPath

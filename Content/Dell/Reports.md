@@ -35,8 +35,9 @@ Select *Only rows where the sources differ* to focus on changes.
 When the model has been built before, the page compares the package with that build. No
 setting is needed, and nothing extra is stored: the previous build is the newest earlier
 report of the same model and operating system in `Logs\DellDriverSources` that has a hardware
-ID CSV. A run that only checked and built nothing is passed over. Delete or move the old
-reports, and the next report says there is no earlier build to compare with.
+ID CSV. A run that only checked and built nothing is passed over, and its own report says
+that the changes are worked out when the package is built. Delete or move the old reports,
+and the next report says there is no earlier build to compare with.
 
 <p align="center">
   <img src="../Screenshots/DellReportChanges.png" alt="The changes since the previous build in the web page" width="900" />
@@ -69,7 +70,7 @@ itself. Each subsequent row records a driver and the decision DAT made.
 | `Included_Importance` | Dell's rating of that release: the support page's, else DCU's |
 | `Included_Source` | Where that release comes from: `DCU`, `Support page`, `DCU and support page` for the same release, or `Driver pack` |
 | `Included_File` | Its file |
-| `Change` | What changed since the previous build of the model: `New`, `Upgraded`, `Downgraded`, `Unchanged`, `Re-released` (the same version under a new release ID), `Changed` (the versions cannot be put in order) or `Removed`. Empty when there is no previous build, and on a row that is in neither package. A driver that is gone from every source has a row of its own, last, with `Included` `No` and `Result` `Removed since the previous build` |
+| `Change` | What changed since the previous build of the model: `New`, `Upgraded`, `Downgraded`, `Unchanged`, `Re-released` (the same version under a new release ID), `Changed` (the versions cannot be put in order) or `Removed`. Empty when there is no previous build, when the run built no package, and on a row that is in neither package. A driver that is gone from every source has a row of its own, last, with `Included` `No` and `Result` `Removed since the previous build` |
 | `Previous_Id`, `Previous_Version` | The release the previous build had |
 | `Result` | `Same release`, `Support page newer`, `DCU newer - DCU kept`, `Only on support page - added`, `Only in DCU - kept`, `From the driver pack - the DUP holds no driver`, `From the driver pack - hardware the package lacks`, `From the driver pack - newer extension INF`, `Older release on support page - left out`, `Same INF files as a newer release - left out`, `Covered by a newer release - left out`, `Not a Dell Update Package - left out`, `No driver files (an application) - left out`, `Covered by the package - not needed`, `Not needed - left out on purpose`, or `Only in driver pack - not in package` |
 | `Match_Driver` | How two releases were found to be one driver: `Release ID` (Dell's ID of one release of a file, such as `G3KPN`: the same ID is the same file), `Dell's older versions` (Dell lists the one as an older version of the other), `File name` (the same name without ID and version), `INF files` (the same set of INF files), `INF files and hardware IDs` (the older's INF files and hardware IDs are all in the newer), `Hardware IDs in the driver pack` (the hardware IDs only the older has are not in the model's driver pack) or `Hardware ID` (a package component installs on the devices of a driver only in the driver pack) |

@@ -83,7 +83,8 @@ try {
     Assert-That (($columns[8..11] -join ',') -eq 'Included_File,Change,Previous_Id,Previous_Version' -and "$((Import-Csv -LiteralPath $csvNone)[0].Change)" -eq '') 'the CSV has the three columns after Included_File, empty'
     $htmlNone = ConvertTo-DATDellReportHtml -Rows $noPrevious -Model 'Example 5000' -Change $none
     Assert-That ($htmlNone -like '*No earlier build of this model to compare with*' -and $htmlNone -notlike '*class="chg *' -and $htmlNone -notlike '*id="chg"*' -and $htmlNone -notlike '*Changes since the previous build</h2>*') 'the page says there is nothing to compare with, and has no marks, summary or filter'
-    Assert-That ((ConvertTo-DATDellReportHtml -Rows $noPrevious -Model 'Example 5000') -like '*No earlier build of this model to compare with*') 'also when no comparison is given at all'
+    $notBuilt = ConvertTo-DATDellReportHtml -Rows $noPrevious -Model 'Example 5000'
+    Assert-That ($notBuilt -like '*What changed since the previous build is worked out when the package is built, and this run built nothing.*' -and $notBuilt -notlike '*No earlier build*' -and $notBuilt -notlike '*class="chg *') 'a report written before the package is built says the changes come with the build'
 
     # The previous build, 28 December: a report with its hardware ID report
     $previousRows = @(
@@ -187,7 +188,9 @@ try {
     Assert-That ((& $rowOf 'Example Wi-Fi Driver').Value -like '*class="chg down"*&#9660; Downgraded*' -and (& $rowOf 'Example <IR> Camera & Driver').Value -like '*<span class="chg new" title="">+ New</span>*') 'downgraded and new have their own marks'
     Assert-That ((& $rowOf 'Example Bluetooth Driver').Value -like '*class="chg other" title="The same version under a new release ID. Previous build: BBBB1 23.60.0.1"*Re-released*') 're-released says it is the same version under a new release ID'
     $storageRow = & $rowOf 'Example Rapid Storage Driver'
-    Assert-That ($storageRow.Value -like '*<small class="chg">= unchanged</small>*' -and $storageRow.Groups[1].Value -match '\bunch\b' -and (& $rowOf 'Example Old Graphics Driver').Groups[1].Value -match '\bunch\b') 'an unchanged row is marked quietly, and the filter hides it and the rows without a change'
+    $oldRow = & $rowOf 'Example Old Graphics Driver'
+    Assert-That ($storageRow.Value -like '*<small class="chg">= unchanged</small>*') 'an unchanged row is marked quietly'
+    Assert-That ("$($storageRow.Groups[1].Value)" -like '*unch*' -and "$($oldRow.Groups[1].Value)" -like '*unch*') "the filter hides it and the rows without a change (classes '$($storageRow.Groups[1].Value)' and '$($oldRow.Groups[1].Value)')"
     Assert-That ((& $rowOf 'Example Watchdog Driver').Value -like '*<b>Not packaged</b><span class="chg down"*Removed <small>was WWWW1 1.0.0.7</small>*') 'a row left out now says removed'
     Assert-That ($html -like '*<h2>Changes since the previous build</h2>*Compared with the build of 2026-12-28 14:03 (Example 5000_Windows1124H2_20261228-140300.csv)*') 'the summary names the build it compares with'
     Assert-That ($html -like '*<span class="chg new">+ 1 new</span> <span class="chg up">&#9650; 5 upgraded</span> <span class="chg down">&#9660; 1 downgraded</span>*2 removed</span> <span class="info">2 unchanged</span>*') 'with the counts of each kind'
@@ -204,8 +207,9 @@ try {
     Write-Host 'In the build'
     $text = Get-Content -LiteralPath $psm1 -Raw
     $build = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-DATDellLatestDriverPackage' }, $true).Extent.Text
-    Assert-That (([regex]::Matches($build, 'Add-DATDellReportChange -Rows \$merge\.Rows')).Count -eq 2 -and $build -match 'Add-DATDellReportChange[^\r\n]*-ExcludePath \$reportPath') 'the changes are worked out before each of the two writes of the report, the second time without this run''s own report'
-    Assert-That (([regex]::Matches($build, '-Change \$reportChange')).Count -eq 4) 'and passed to the CSV and the HTML both times'
+    $at = { param($t) $build.IndexOf($t) }
+    Assert-That (([regex]::Matches($build, 'Add-DATDellReportChange -Rows \$merge\.Rows')).Count -eq 1 -and $build -match 'Add-DATDellReportChange[^\r\n]*-ExcludePath \$reportPath' -and (& $at 'Add-DATDellReportChange') -gt (& $at 'Add-DATDellReportHardwareId')) 'the changes are worked out once, after the extraction, when the rows are what the package got, and without this run''s own report'
+    Assert-That (([regex]::Matches($build, '-Change \$reportChange')).Count -eq 2) 'and passed to the CSV and the HTML written after the extraction'
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
