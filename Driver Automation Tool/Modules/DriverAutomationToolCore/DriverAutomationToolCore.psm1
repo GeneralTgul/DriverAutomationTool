@@ -4570,6 +4570,223 @@ function Invoke-DATDriverExclusion {
 }
 #endregion Exclude drivers
 
+#region Driver overrides list (Settings\DriverOverrides.json, edited from the UI)
+# The Driver Overrides view lists, adds, changes and removes the custom driver entries and the
+# exclude rules. Nothing here decides what is valid: a change is written to a copy of the file,
+# the copy is read by the functions the build uses (Get-DATDriverOverrides and
+# Get-DATDriverExcludeRule), and it replaces the file only when both accept it.
+
+function Read-DATDriverOverridesDocument {
+    <#
+    .SYNOPSIS
+        The DriverOverrides.json file as it is written, with every field it has, known to the
+        tool or not. A missing or empty file is an empty document. Reads only.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$Path
+    )
+    $empty = New-Object psobject
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $empty }
+    $raw = [System.IO.File]::ReadAllText($Path)
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $empty }
+    $convert = @{ ErrorAction = 'Stop' }
+    # PowerShell 7 would turn a text that looks like a date into a date, and write it back in another form
+    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { $convert['DateKind'] = 'String' }
+    try {
+        $json = $raw | ConvertFrom-Json @convert
+    } catch {
+        throw "DriverOverrides.json is not valid JSON ($Path): $($_.Exception.Message)"
+    }
+    # A list with one object in it comes out of ConvertFrom-Json as that object, so the text decides
+    if ($raw.TrimStart()[0] -ne '{' -or $json -isnot [System.Management.Automation.PSCustomObject]) {
+        throw "DriverOverrides.json is not valid ($Path): the file is not a JSON object with the lists CustomDrivers and ExcludeDrivers"
+    }
+    return $json
+}
+
+function Save-DATDriverOverridesDocument {
+    <#
+    .SYNOPSIS
+        Writes a changed DriverOverrides.json, but only when the build would accept it.
+    .DESCRIPTION
+        The document is written to DriverOverrides.json.tmp and read back by
+        Get-DATDriverOverrides and Get-DATDriverExcludeRule, the functions every build reads the
+        file with. If either refuses it, the copy is removed, the file is left as it was and the
+        problems are thrown. Otherwise the file as it was is kept as DriverOverrides.json.bak
+        and the copy takes its place.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][object]$Document
+    )
+    $directory = Split-Path -Path $Path -Parent
+    if ($directory -and -not (Test-Path -LiteralPath $directory)) { New-Item -Path $directory -ItemType Directory -Force | Out-Null }
+    $tmp = "$Path.tmp"
+    # With a byte order mark, so Windows PowerShell 5.1 reads names outside ASCII as they were written
+    [System.IO.File]::WriteAllText($tmp, ($Document | ConvertTo-Json -Depth 32), (New-Object System.Text.UTF8Encoding($true)))
+    $problems = New-Object System.Collections.Generic.List[string]
+    foreach ($reader in 'Get-DATDriverOverrides', 'Get-DATDriverExcludeRule') {
+        try {
+            $null = & $reader -Path $tmp
+        } catch {
+            $problem = "$($_.Exception.Message)".Replace($tmp, $Path)
+            if (-not $problems.Contains($problem)) { $problems.Add($problem) }
+        }
+    }
+    if ($problems.Count -gt 0) {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw ($problems -join "`n")
+    }
+    if (Test-Path -LiteralPath $Path -PathType Leaf) { Copy-Item -LiteralPath $Path -Destination "$Path.bak" -Force -ErrorAction Stop }
+    Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+}
+
+function Get-DATDriverOverrideList {
+    <#
+    .SYNOPSIS
+        The custom driver entries and the exclude rules of a DriverOverrides.json file, for the
+        Driver Overrides view.
+    .DESCRIPTION
+        Both lists come from the functions the build reads the file with, so the view shows what
+        a build would use. Each custom driver entry also has the full path of its folder
+        (FolderPath) and what is in it (FolderStatus). A file the build would refuse gives its
+        problems in Problem, and the lists it could still read. Reads only, and never throws.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$Path,
+        [string]$SettingsDirectory = ''
+    )
+    if (-not $SettingsDirectory) { $SettingsDirectory = Split-Path -Path $Path -Parent }
+    $lists = @{ CustomDrivers = @(); ExcludeDrivers = @() }
+    $problems = New-Object System.Collections.Generic.List[string]
+    $readers = @{ CustomDrivers = 'Get-DATDriverOverrides'; ExcludeDrivers = 'Get-DATDriverExcludeRule' }
+    foreach ($list in 'CustomDrivers', 'ExcludeDrivers') {
+        try {
+            $lists[$list] = @(& $readers[$list] -Path $Path)
+        } catch {
+            $problem = "$($_.Exception.Message)"
+            if (-not $problems.Contains($problem)) { $problems.Add($problem) }
+        }
+    }
+    foreach ($entry in $lists['CustomDrivers']) {
+        $folderPath = Resolve-DATCustomDriverFolder -Folder $entry.Folder -SettingsDirectory $SettingsDirectory
+        $status = 'Folder not found'
+        if (Test-Path -LiteralPath $folderPath -PathType Container) {
+            $infCount = @(Get-ChildItem -LiteralPath $folderPath -Filter '*.inf' -Recurse -File -ErrorAction SilentlyContinue).Count
+            $status = if ($infCount -gt 0) { "$infCount .inf file(s)" } else { 'No .inf files' }
+        }
+        $entry | Add-Member -NotePropertyName FolderPath -NotePropertyValue $folderPath -Force
+        $entry | Add-Member -NotePropertyName FolderStatus -NotePropertyValue $status -Force
+    }
+    return [pscustomobject]@{
+        Path           = $Path
+        Exists         = (Test-Path -LiteralPath $Path -PathType Leaf)
+        CustomDrivers  = $lists['CustomDrivers']
+        ExcludeDrivers = $lists['ExcludeDrivers']
+        Problem        = ($problems -join "`n")
+    }
+}
+
+function Set-DATDriverOverrideEntry {
+    <#
+    .SYNOPSIS
+        Adds a custom driver entry or an exclude rule to DriverOverrides.json, or changes one.
+    .DESCRIPTION
+        -Entry has the fields to set, by the names the file uses: Name, OEM, Models, Folder,
+        ReplaceSources, NotifyOnNewer and Reason for CustomDrivers; Name, OEM, Models, Class,
+        Provider, HardwareId, NamePattern, Reason, BrokenVersion and Note for ExcludeDrivers.
+        With -OriginalName the entry of that name is changed, otherwise a new one is added last.
+        A text field that is set to nothing is taken out of the entry. Everything else in the
+        file stays as it is written: the other entries, the other list, and any field the tool
+        does not know, in this entry too.
+        The file is only replaced when the build would accept it (Save-DATDriverOverridesDocument);
+        otherwise this throws with the problems and nothing is written.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][ValidateSet('CustomDrivers', 'ExcludeDrivers')][string]$List,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Entry,
+        [string]$OriginalName = ''
+    )
+    $fields = if ($List -eq 'CustomDrivers') {
+        [ordered]@{ Name = 'Required'; OEM = 'List'; Models = 'List'; Folder = 'Text'; ReplaceSources = 'Flag'; NotifyOnNewer = 'Flag'; Reason = 'Text' }
+    } else {
+        [ordered]@{ Name = 'Required'; OEM = 'List'; Models = 'List'; Class = 'Text'; Provider = 'Text'; HardwareId = 'Text'; NamePattern = 'Text'; Reason = 'Required'; BrokenVersion = 'Text'; Note = 'Text' }
+    }
+    foreach ($key in $Entry.Keys) {
+        if (-not $fields.Contains("$key")) { throw "'$key' is not a field of $List in DriverOverrides.json" }
+    }
+
+    $document = Read-DATDriverOverridesDocument -Path $Path
+    $items = New-Object System.Collections.Generic.List[object]
+    if ($null -ne $document.PSObject.Properties[$List]) { foreach ($item in @($document.$List)) { $items.Add($item) } }
+
+    $target = $null
+    if ($OriginalName.Trim()) {
+        $target = @($items | Where-Object { $null -ne $_ -and [string]::Equals("$($_.Name)".Trim(), $OriginalName.Trim(), [System.StringComparison]::OrdinalIgnoreCase) })[0]
+        if ($null -eq $target -or $target -isnot [System.Management.Automation.PSCustomObject]) {
+            throw "'$($OriginalName.Trim())' is no longer in $List of DriverOverrides.json ($Path). The file was changed outside the tool -- refresh the list."
+        }
+    } else {
+        $target = New-Object psobject
+        $items.Add($target)
+    }
+
+    foreach ($field in $fields.Keys) {
+        if (-not $Entry.Contains($field)) { continue }
+        $value = $Entry[$field]
+        $keep = $true
+        switch ($fields[$field]) {
+            'List' { $value = [string[]]@(@($value) | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
+            'Flag' { $value = [bool]$value }
+            'Required' { $value = "$value".Trim() }
+            'Text' { $value = "$value".Trim(); $keep = [bool]$value }
+        }
+        if (-not $keep) {
+            $target.PSObject.Properties.Remove($field)
+        } elseif ($null -ne $target.PSObject.Properties[$field]) {
+            $target.$field = $value
+        } else {
+            $target | Add-Member -NotePropertyName $field -NotePropertyValue $value
+        }
+    }
+
+    if ($null -ne $document.PSObject.Properties[$List]) { $document.$List = $items.ToArray() } else { $document | Add-Member -NotePropertyName $List -NotePropertyValue $items.ToArray() }
+    Save-DATDriverOverridesDocument -Path $Path -Document $document
+}
+
+function Remove-DATDriverOverrideEntry {
+    <#
+    .SYNOPSIS
+        Takes a custom driver entry or an exclude rule out of DriverOverrides.json. The rest of
+        the file stays as it is written, and the folder of a custom driver is not touched.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][ValidateSet('CustomDrivers', 'ExcludeDrivers')][string]$List,
+        [Parameter(Mandatory)][string]$Name
+    )
+    $document = Read-DATDriverOverridesDocument -Path $Path
+    $items = New-Object System.Collections.Generic.List[object]
+    if ($null -ne $document.PSObject.Properties[$List]) { foreach ($item in @($document.$List)) { $items.Add($item) } }
+    $index = -1
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        if ($null -ne $items[$i] -and [string]::Equals("$($items[$i].Name)".Trim(), $Name.Trim(), [System.StringComparison]::OrdinalIgnoreCase)) { $index = $i; break }
+    }
+    if ($index -lt 0) {
+        throw "'$($Name.Trim())' is no longer in $List of DriverOverrides.json ($Path). The file was changed outside the tool -- refresh the list."
+    }
+    $items.RemoveAt($index)
+    $document.$List = $items.ToArray()
+    Save-DATDriverOverridesDocument -Path $Path -Document $document
+}
+#endregion Driver overrides list
+
 function Invoke-DATDriverFilePackaging {
     param (
         [string]$FilePath,
