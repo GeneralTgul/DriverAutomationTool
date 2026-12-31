@@ -16749,12 +16749,14 @@ function ConvertTo-DATDellReportRow {
         _Source (DCU, Support page, or DCU and support page when they are the same release) and _File. Then Result, Match_Driver (how the sources were found
         to be one driver) and Match_Newest (what decided which is newest), then DCU, the support page
         and the driver pack with the same five columns each (Id, Version, ReleaseDate, Type, Importance),
-        the hardware ID counts, and Note last. Every release date is
+        the hardware ID counts, and Note last. Change, Previous_Id and Previous_Version come after
+        Included_File: what changed since the previous build of the model (Add-DATDellReportChange),
+        empty when there is none. Every release date is
         given as yyyy-MM-dd. FileKey is internal and left out. A row without Result, such as a row
         of the hardware ID report, has its own columns and is passed on as it is.
     #>
     param ([object[]]$Rows = @())
-    $first = 'Category', 'Driver', 'Included', 'Included_Id', 'Included_Version', 'Included_ReleaseDate', 'Included_Importance', 'Included_Source', 'Included_File', 'Result', 'Match_Driver', 'Match_Newest'
+    $first = 'Category', 'Driver', 'Included', 'Included_Id', 'Included_Version', 'Included_ReleaseDate', 'Included_Importance', 'Included_Source', 'Included_File', 'Change', 'Previous_Id', 'Previous_Version', 'Result', 'Match_Driver', 'Match_Newest'
     foreach ($r in $Rows) {
         if ($r.PSObject.Properties.Name -notcontains 'Result') { $r; continue }
         $res = "$($r.Result)"
@@ -16789,6 +16791,178 @@ function ConvertTo-DATDellReportRow {
     }
 }
 
+function Compare-DATDellReportVersion {
+    <#
+    .SYNOPSIS
+        Compares the version texts of one driver in two builds: 1 when Current is newer, -1 when it
+        is older, 0 when they are the same version, and $null when the texts differ but cannot be
+        put in order.
+    .DESCRIPTION
+        Dell writes a version as the vendor's numbers (10.0.220.1, 2313.4.16.0), as its own revision
+        (A09, A07.01) or as both ('6.0.9954.2, A88'). The vendor's numbers decide when both texts
+        have them: each part is compared as a number, and a missing part counts as 0. Dell's
+        revision decides when the numbers are the same or missing, as Dell starts it over when it
+        renames a driver.
+    #>
+    param ([string]$Current, [string]$Previous)
+    if ("$Current".Trim() -ieq "$Previous".Trim()) { return 0 }
+    $parse = {
+        param($t)
+        $numbers = $null; $revision = $null
+        foreach ($token in @("$t" -split '[,;\s]+' | Where-Object { $_ })) {
+            if ($null -eq $revision -and $token -match '^[A-Za-z](\d{1,3}(?:\.\d+)*)$') { $revision = $Matches[1] }
+            elseif ($null -eq $numbers -and $token -match '^\d+(?:\.\d+)*$') { $numbers = $token }
+        }
+        [pscustomobject]@{
+            Numbers  = @(if ($numbers) { $numbers -split '\.' | ForEach-Object { [bigint]::Parse($_) } })
+            Revision = @(if ($revision) { $revision -split '\.' | ForEach-Object { [bigint]::Parse($_) } })
+        }
+    }
+    $order = {
+        param([object[]]$x, [object[]]$y)
+        for ($i = 0; $i -lt [Math]::Max($x.Count, $y.Count); $i++) {
+            $a = if ($i -lt $x.Count) { $x[$i] } else { [bigint]::Zero }
+            $b = if ($i -lt $y.Count) { $y[$i] } else { [bigint]::Zero }
+            $c = [bigint]::Compare($a, $b)
+            if ($c -ne 0) { return [Math]::Sign($c) }
+        }
+        0
+    }
+    $cur = & $parse $Current
+    $prev = & $parse $Previous
+    $told = $false
+    if ($cur.Numbers.Count -gt 0 -and $prev.Numbers.Count -gt 0) {
+        $told = $true
+        $c = & $order $cur.Numbers $prev.Numbers
+        if ($c -ne 0) { return $c }
+    }
+    if ($cur.Revision.Count -gt 0 -and $prev.Revision.Count -gt 0) { return (& $order $cur.Revision $prev.Revision) }
+    # The same numbers and a revision on one side only (1.0.50 against '1.0.50.0, A01') is the same version
+    if ($told) { return 0 }
+    return $null
+}
+
+function Get-DATDellPreviousReport {
+    <#
+    .SYNOPSIS
+        The driver source report of the previous build of a model: its path, its time and its rows,
+        or $null when there is none.
+    .DESCRIPTION
+        Every run of a support page build writes DellDriverSources\<model>_<OS>_<time>.csv in the
+        log folder, and a run that built the package also writes <the same name>_HardwareIds.csv,
+        after the extraction. The previous build is the newest such report of the same model and
+        operating system: a run that only checked and found nothing new, or a Driver Pack Explorer
+        lookup, built no package and is passed over. Nothing new is stored for this.
+    .PARAMETER ExcludePath
+        The report of this run, when it is already written.
+    #>
+    param ([Parameter(Mandatory)][string]$Model, [string]$WindowsVersion, [string]$ExcludePath, [string]$Directory)
+    try {
+        if (-not $Directory) { $Directory = Join-Path $global:LogDirectory 'DellDriverSources' }
+        if (-not (Test-Path -LiteralPath $Directory)) { return $null }
+        $pattern = '^' + [regex]::Escape(("{0}_{1}_" -f (ConvertTo-DATSafePathSegment -Segment $Model), ($WindowsVersion -replace '\s', ''))) + '(\d{8}-\d{6})\.csv$'
+        $file = Get-ChildItem -LiteralPath $Directory -Filter '*.csv' -File |
+            Where-Object { $_.Name -match $pattern -and $_.FullName -ne $ExcludePath -and (Test-Path -LiteralPath ($_.FullName -replace '\.csv$', '_HardwareIds.csv')) } |
+            Sort-Object { [regex]::Match($_.Name, $pattern).Groups[1].Value } -Descending | Select-Object -First 1
+        if (-not $file) { return $null }
+        $time = [datetime]::ParseExact([regex]::Match($file.Name, $pattern).Groups[1].Value, 'yyyyMMdd-HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
+        return [pscustomobject]@{ Path = $file.FullName; Time = $time; Rows = @(Import-Csv -LiteralPath $file.FullName -Encoding UTF8) }
+    } catch {
+        Write-DATLogEntry -Value "[Dell Support] The report of the previous build could not be read, so this report has no comparison: $($_.Exception.Message)" -Severity 2
+        return $null
+    }
+}
+
+function Add-DATDellReportChange {
+    <#
+    .SYNOPSIS
+        Marks each row of the driver source report with what changed since the previous build of
+        the model, and returns the summary and the drivers that are gone.
+    .DESCRIPTION
+        Sets Change, Previous_Id and Previous_Version on every row. A driver in the package is New,
+        Upgraded, Downgraded or Unchanged. Re-released is the same version under a new release ID,
+        and Changed a version text that cannot be put in order against the previous one. A row that
+        was in the previous package and is left out now is Removed. All three are empty when there
+        is no previous build, or on a row that is in neither package.
+        A driver of this build is the previous build's driver with the same release ID, else the
+        same category and name, else the same DUP file name without release ID and version (Dell
+        renames drivers). Returns HasPrevious, PreviousPath, PreviousTime, Counts (per Change),
+        Categories (per Change, the categories and how many drivers in each), RemovedRows (the
+        drivers of the previous package that have no row in this report, as report rows) and
+        Summary (one line for the log).
+    .PARAMETER Previous
+        The previous report (Get-DATDellPreviousReport). Looked up when not given.
+    #>
+    param (
+        [object[]]$Rows = @(),
+        [Parameter(Mandatory)][string]$Model,
+        [string]$WindowsVersion,
+        [string]$ExcludePath,
+        [object]$Previous
+    )
+    $names = 'New', 'Upgraded', 'Downgraded', 'Re-released', 'Changed', 'Removed', 'Unchanged'
+    $result = [pscustomobject]@{ HasPrevious = $false; PreviousPath = ''; PreviousTime = $null; Counts = [ordered]@{}; Categories = [ordered]@{}; RemovedRows = @(); Summary = '' }
+    foreach ($n in $names) { $result.Counts[$n] = 0; $result.Categories[$n] = [ordered]@{} }
+    foreach ($row in @($Rows)) {
+        foreach ($p in 'Change', 'Previous_Id', 'Previous_Version') { $row | Add-Member -NotePropertyName $p -NotePropertyValue '' -Force }
+    }
+    if (-not $Previous) { $Previous = Get-DATDellPreviousReport -Model $Model -WindowsVersion $WindowsVersion -ExcludePath $ExcludePath }
+    if (-not $Previous) { return $result }
+    $result.HasPrevious = $true; $result.PreviousPath = "$($Previous.Path)"; $result.PreviousTime = $Previous.Time
+
+    $nameKey = { param($r) "$($r.Category)|$($r.Driver)".Trim().ToLowerInvariant() }
+    $fileKey = { param($r) if ("$($r.Included_File)") { Get-DATDellDupFileKey -FileName "$($r.Included_File)" } else { '' } }
+    $old = @($Previous.Rows | Where-Object { "$($_.Included)" -eq 'Yes' } | ForEach-Object { [pscustomobject]@{ Row = $_; Used = $false; Name = (& $nameKey $_); File = (& $fileKey $_) } })
+    $set = {
+        param($row, $change, $was)
+        $row.Change = $change
+        if ($was) { $row.Previous_Id = "$($was.Row.Included_Id)"; $row.Previous_Version = "$($was.Row.Included_Version)"; $was.Used = $true }
+        $result.Counts[$change]++
+        $category = "$($row.Category)"
+        $result.Categories[$change][$category] = 1 + [int]$result.Categories[$change][$category]
+    }
+    # Included is worked out from Result in the report's own columns, one output row per row
+    $report = @(ConvertTo-DATDellReportRow -Rows $Rows)
+    $open = [System.Collections.Generic.List[object]]::new()
+    for ($i = 0; $i -lt $Rows.Count; $i++) {
+        if ("$($report[$i].Included)" -ne 'Yes') { continue }
+        $id = "$($Rows[$i].Included_Id)"
+        $was = if ($id) { $old | Where-Object { -not $_.Used -and "$($_.Row.Included_Id)" -ieq $id } | Select-Object -First 1 }
+        if ($was) { & $set $Rows[$i] 'Unchanged' $was } else { $open.Add($Rows[$i]) }
+    }
+    foreach ($row in $open) {
+        $name = & $nameKey $row
+        $file = & $fileKey $row
+        $was = $old | Where-Object { -not $_.Used -and $_.Name -eq $name } | Select-Object -First 1
+        if (-not $was -and $file) { $was = $old | Where-Object { -not $_.Used -and $_.File -eq $file } | Select-Object -First 1 }
+        if (-not $was) { & $set $row 'New' $null; continue }
+        $order = Compare-DATDellReportVersion -Current "$($row.Included_Version)" -Previous "$($was.Row.Included_Version)"
+        $change = if ($null -eq $order) { 'Changed' } elseif ($order -gt 0) { 'Upgraded' } elseif ($order -lt 0) { 'Downgraded' } else { 'Re-released' }
+        & $set $row $change $was
+    }
+    # A row that is left out now and was in the previous package under the same name
+    for ($i = 0; $i -lt $Rows.Count; $i++) {
+        if ("$($report[$i].Included)" -ne 'No') { continue }
+        $name = & $nameKey $Rows[$i]
+        $was = $old | Where-Object { -not $_.Used -and $_.Name -eq $name } | Select-Object -First 1
+        if ($was) { & $set $Rows[$i] 'Removed' $was }
+    }
+    $result.RemovedRows = @(foreach ($was in @($old | Where-Object { -not $_.Used })) {
+            $row = [pscustomobject]@{
+                Category = "$($was.Row.Category)"; Driver = "$($was.Row.Driver)"; Result = 'Removed since the previous build'
+                Change = ''; Previous_Id = ''; Previous_Version = ''
+                Note = "Not in this build; the previous build had $($was.Row.Included_Id) $($was.Row.Included_Version)"
+            }
+            & $set $row 'Removed' $was
+            $row
+        })
+    $changed = @($names | Where-Object { $_ -ne 'Unchanged' -and $result.Counts[$_] -gt 0 } | ForEach-Object {
+            "$($result.Counts[$_]) $($_.ToLowerInvariant()) ($(@($result.Categories[$_].Keys) -join ', '))"
+        })
+    $result.Summary = "$(if ($changed.Count) { $changed -join ', ' } else { 'no driver changed' }), $($result.Counts['Unchanged']) unchanged since the build of $($Previous.Time.ToString('yyyy-MM-dd HH:mm'))"
+    return $result
+}
+
 function Export-DATDellDriverSourceReport {
     <#
     .SYNOPSIS
@@ -16801,7 +16975,9 @@ function Export-DATDellDriverSourceReport {
         [Parameter(Mandatory)][string]$Model,
         [string]$WindowsVersion,
         # Rewrites this report, once the hardware IDs are added after the extraction
-        [string]$Path
+        [string]$Path,
+        # What changed since the previous build (Add-DATDellReportChange): its removed drivers get rows of their own, last
+        [object]$Change
     )
     try {
         if ($Path) {
@@ -16813,7 +16989,7 @@ function Export-DATDellDriverSourceReport {
             $path = Join-Path $dir $name
         }
         # UTF-8 with BOM, so that Excel opens it with the right characters
-        @(ConvertTo-DATDellReportRow -Rows $Rows) | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
+        @(ConvertTo-DATDellReportRow -Rows (@($Rows) + @(if ($Change) { $Change.RemovedRows }))) | Export-Csv -Path $path -NoTypeInformation -Encoding UTF8
         return $path
     } catch {
         Write-DATLogEntry -Value "[Dell Support] Could not write the driver source report: $($_.Exception.Message)" -Severity 2
@@ -16834,6 +17010,9 @@ function ConvertTo-DATDellReportHtml {
         then come from DCU or the support page), and red when it lacks the driver.
         The style and the script are in the page, and nothing is fetched. The table and the filter
         work without script; the hardware ID search needs it. Every text is HTML encoded.
+        With -Change, each row has a mark for what changed since the previous build of the model
+        (upgraded, new, downgraded ...) with the previous version, a summary above the table names
+        the categories and the removed drivers, and a second filter shows only the changed rows.
     .PARAMETER Rows
         The rows of the driver source report (Merge-DATDellSupportPageComponent).
     .PARAMETER HardwareIdRows
@@ -16846,7 +17025,9 @@ function ConvertTo-DATDellReportHtml {
         [object[]]$HardwareIdRows = @(),
         [Parameter(Mandatory)][string]$Model,
         [string]$WindowsVersion,
-        [string[]]$Notes = @()
+        [string[]]$Notes = @(),
+        # What changed since the previous build (Add-DATDellReportChange), which has marked the rows
+        [object]$Change
     )
     $enc = { param($t) [System.Net.WebUtility]::HtmlEncode("$t") }
     $split = { param($t) @("$t" -split ' / ' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
@@ -16878,6 +17059,19 @@ function ConvertTo-DATDellReportHtml {
     }
 
     $mark = @{ good = '&#10003;'; warn = '&#8595;'; bad = '&#10005;' }
+    # The mark of a row for what changed since the previous build: the style class and the sign
+    $compared = $Change -and $Change.HasPrevious
+    $changeMark = @{ 'New' = 'new', '+'; 'Upgraded' = 'up', '&#9650;'; 'Downgraded' = 'down', '&#9660;'; 'Re-released' = 'other', '&#8635;'; 'Changed' = 'other', '&#8800;'; 'Removed' = 'down', '&#10005;' }
+    $changeHint = @{ 'Re-released' = 'The same version under a new release ID'; 'Changed' = 'The version texts cannot be put in order' }
+    $badge = {
+        param($change, $id, $version)
+        if (-not $compared -or -not "$change") { return '' }
+        $was = @("$id", "$version" | Where-Object { $_ }) -join ' '
+        if ($change -eq 'Unchanged') { return '<small class="chg">= unchanged</small>' }
+        if (-not $changeMark.ContainsKey("$change")) { return '' }
+        $title = @($changeHint["$change"], $(if ($was) { "Previous build: $was" }) | Where-Object { $_ }) -join '. '
+        "<span class=`"chg $($changeMark["$change"][0])`" title=`"$(& $enc $title)`">$($changeMark["$change"][1]) $(& $enc $change)$(if ($was) { " <small>was $(& $enc $was)</small>" })</span>"
+    }
     $cell = {
         param($state, $id, $version, $date, $text, $more)
         if (-not $id) { return "<td class=`"cell $state`"><span class=`"st`">$($mark[$state])</span>$(& $enc $text)</td>" }
@@ -16945,10 +17139,10 @@ function ConvertTo-DATDellReportHtml {
         $same = ($fromPack -or ($samePack -and -not $packOlder)) -and $sourceCells[0].State -eq 'good' -and $sourceCells[1].State -eq 'good'
 
         $idCount = if ("$($r.Included_HardwareIdCount)") { "$($r.Included_HardwareIdCount)" } else { "$($r.DriverPack_HardwareIdCount)" }
-        $class = @($(if ($same) { 'same' }), $(if (-not $in) { 'out' }) | Where-Object { $_ }) -join ' '
+        $class = @($(if ($same) { 'same' }), $(if (-not $in) { 'out' }), $(if ($compared -and "$($r.Change)" -in '', 'Unchanged') { 'unch' }) | Where-Object { $_ }) -join ' '
         [void]$table.Append("<tr class=`"$class`"><td>$(& $enc $r.Category)</td><td>$(& $enc $r.Driver)$(if ($idCount) { "<small>$(& $enc $idCount) hardware IDs</small>" })</td>")
         [void]$table.Append($packCell).Append($sourceCells[0].Html).Append($sourceCells[1].Html)
-        [void]$table.Append("<td>$(if ($in) { "<b>$(& $enc $got)</b> $(& $enc $r.Included_Version)<small>$(& $enc $source)</small>" } else { '<b>Not packaged</b>' })<small>$(& $enc $r.Result)</small>$(if ("$($r.Note)") { "<details><summary>Note</summary>$(& $enc $r.Note)</details>" })</td></tr>`n")
+        [void]$table.Append("<td>$(if ($in) { "<b>$(& $enc $got)</b> $(& $enc $r.Included_Version)<small>$(& $enc $source)</small>" } else { '<b>Not packaged</b>' })$(& $badge $r.Change $r.Previous_Id $r.Previous_Version)<small>$(& $enc $r.Result)</small>$(if ("$($r.Note)") { "<details><summary>Note</summary>$(& $enc $r.Note)</details>" })</td></tr>`n")
     }
 
     # The parts of a tile's small line that are not zero, as "2 newer than the driver pack, 1 not in it"
@@ -17028,6 +17222,24 @@ function ConvertTo-DATDellReportHtml {
 "@
     }
 
+    # What changed since the previous build: the counts, the categories of each kind and the removed drivers
+    $changeHtml = '<p class="info">No earlier build of this model to compare with, so the rows have no change marks.</p>'
+    $changeFilter = ''
+    if ($compared) {
+        $kinds = @($Change.Counts.Keys | Where-Object { $_ -ne 'Unchanged' -and $Change.Counts[$_] -gt 0 })
+        $sum = @(foreach ($k in $kinds) { "<span class=`"chg $($changeMark[$k][0])`">$($changeMark[$k][1]) $($Change.Counts[$k]) $(& $enc $k.ToLowerInvariant())</span>" })
+        $lines = @(foreach ($k in $kinds) {
+                $cats = @(foreach ($c in $Change.Categories[$k].Keys) { "$c$(if ($Change.Categories[$k][$c] -gt 1) { " ($($Change.Categories[$k][$c]))" })" }) -join ', '
+                "<li><b>$(& $enc $k):</b> $(& $enc $cats)</li>"
+            })
+        $gone = @(foreach ($g in @($Change.RemovedRows)) { "<li>$(& $enc "$($g.Category): $($g.Driver)") <small>was $(& $enc "$($g.Previous_Id) $($g.Previous_Version)")</small></li>" })
+        $changeHtml = "<h2>Changes since the previous build</h2>`n<p class=`"info`">Compared with the build of $($Change.PreviousTime.ToString('yyyy-MM-dd HH:mm')) ($(& $enc ([IO.Path]::GetFileName("$($Change.PreviousPath)")))).</p>`n" +
+            "<p class=`"chgsum`">$(if ($sum.Count) { $sum -join ' ' } else { 'No driver changed.' }) <span class=`"info`">$($Change.Counts['Unchanged']) unchanged</span></p>" +
+            $(if ($lines.Count) { "`n<ul class=`"chglist`">$($lines -join '')</ul>" }) +
+            $(if ($gone.Count) { "`n<p>No longer in the package and in no source of this build:</p><ul class=`"chglist`">$($gone -join '')</ul>" })
+        $changeFilter = ' <input type="checkbox" id="chg"> <label for="chg">Only rows that changed since the previous build</label>'
+    }
+
     $noteList = @($Notes | Where-Object { "$_" })
     $noteHtml = if ($noteList.Count) { "<details class=`"notes`"><summary>Notes from the build log ($($noteList.Count))</summary><ul>$(@($noteList | ForEach-Object { "<li>$(& $enc $_)</li>" }) -join '')</ul></details>" } else { '' }
     $title = & $enc "$Model$(if ($WindowsVersion) { ", $WindowsVersion" })"
@@ -17039,8 +17251,8 @@ function ConvertTo-DATDellReportHtml {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Dell driver sources: $title</title>
 <style>
-:root { color-scheme: light dark; --bg: #fff; --fg: #1b1f24; --dim: #57606a; --line: #d0d7de; --head: #f3f5f7; --good: #d9f2e1; --warn: #fdf0c4; --bad: #fbdcda; }
-@media (prefers-color-scheme: dark) { :root { --bg: #14171b; --fg: #e6e9ec; --dim: #a0a8b1; --line: #363c44; --head: #1f242a; --good: #17402a; --warn: #473a0d; --bad: #4d2222; } }
+:root { color-scheme: light dark; --bg: #fff; --fg: #1b1f24; --dim: #57606a; --line: #d0d7de; --head: #f3f5f7; --good: #d9f2e1; --warn: #fdf0c4; --bad: #fbdcda; --new: #d8e8fb; }
+@media (prefers-color-scheme: dark) { :root { --bg: #14171b; --fg: #e6e9ec; --dim: #a0a8b1; --line: #363c44; --head: #1f242a; --good: #17402a; --warn: #473a0d; --bad: #4d2222; --new: #1c3557; } }
 body { margin: 24px; background: var(--bg); color: var(--fg); font: 14px/1.45 "Segoe UI", system-ui, sans-serif; }
 h1 { font-size: 22px; margin: 0 0 4px; } h2 { font-size: 17px; margin: 28px 0 8px; }
 small, .info { color: var(--dim); } td small { display: block; font-size: 12px; }
@@ -17051,6 +17263,9 @@ th, td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; vert
 .good { background: var(--good); } .warn { background: var(--warn); } .bad { background: var(--bad); }
 .cell small { color: inherit; } .st { display: inline-block; width: 1.3em; font-weight: 700; } .key span { padding: 2px 8px; margin-right: 8px; border-radius: 4px; }
 tr.out td:nth-child(-n+2) { color: var(--dim); } #diff:checked ~ .wrap tr.same { display: none; }
+.chg { display: block; width: fit-content; margin: 2px 0; font-size: 12px; } span.chg { padding: 1px 7px; border-radius: 10px; font-weight: 600; background: var(--head); } .chg small { display: inline; font-weight: 400; color: inherit; }
+.chg.up { background: var(--good); } .chg.new { background: var(--new); } .chg.down { background: var(--bad); } .chg.other { background: var(--warn); }
+.chgsum .chg { display: inline-block; font-size: 13px; margin-right: 4px; } .chglist { margin: 6px 0; padding-left: 20px; } .chglist small { display: inline; } #chg:checked ~ .wrap tr.unch { display: none; }
 #q { width: 340px; max-width: 100%; padding: 5px 8px; font: inherit; }
 </style>
 </head>
@@ -17058,10 +17273,11 @@ tr.out td:nth-child(-n+2) { color: var(--dim); } #diff:checked ~ .wrap tr.same {
 <h1>$title</h1>
 <p class="info">Where each driver of the Dell Latest Drivers package comes from. Written by Driver Automation Tool, $(Get-Date -Format 'yyyy-MM-dd HH:mm').</p>
 <div class="tiles">$($tiles -join '')</div>
+$changeHtml
 <h2>Drivers</h2>
 <p class="key"><span class="good">&#10003; packaged</span><span class="warn">&#8595; older or replaced</span><span class="bad">&#10005; missing</span></p>
 <p class="info">A driver pack cell is green only when the files come from the pack. With the same release ID as DCU or the support page it is yellow and says replaced, as the package has the files of that download; the INF versions of both are shown, since the pack can hold an older revision.</p>
-<input type="checkbox" id="diff"> <label for="diff">Only rows where the sources differ</label>
+<input type="checkbox" id="diff"> <label for="diff">Only rows where the sources differ</label>$changeFilter
 <div class="wrap"><table id="drivers"><thead><tr><th>Category</th><th>Driver</th><th>Driver pack</th><th>DCU</th><th>Support page</th><th>Package</th></tr></thead><tbody>
 $($table.ToString())</tbody></table></div>
 $noteHtml
@@ -17085,11 +17301,12 @@ function Export-DATDellDriverSourceHtml {
         [Parameter(Mandatory)][string]$Model,
         [string]$WindowsVersion,
         [string[]]$Notes = @(),
-        [Parameter(Mandatory)][string]$CsvPath
+        [Parameter(Mandatory)][string]$CsvPath,
+        [object]$Change
     )
     try {
         $path = [IO.Path]::ChangeExtension($CsvPath, '.html')
-        $html = ConvertTo-DATDellReportHtml -Rows $Rows -HardwareIdRows $HardwareIdRows -Model $Model -WindowsVersion $WindowsVersion -Notes $Notes
+        $html = ConvertTo-DATDellReportHtml -Rows $Rows -HardwareIdRows $HardwareIdRows -Model $Model -WindowsVersion $WindowsVersion -Notes $Notes -Change $Change
         [IO.File]::WriteAllText($path, $html, [System.Text.UTF8Encoding]::new($false))
         return $path
     } catch {
@@ -17424,10 +17641,13 @@ function Invoke-DATDellLatestDriverPackage {
         $selected = @($merge.Selected | Sort-Object Category, Name)
         Write-DATLogEntry -Value "[Dell] Support page source: $($selected.Count) driver component(s) after merging Dell's support page ($($supportList.ProductCode)) into the DCU selection" -Severity 1
         foreach ($note in @($merge.Notes)) { Write-DATLogEntry -Value "[Dell Support] $note" -Severity 1 }
-        $reportPath = Export-DATDellDriverSourceReport -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion
+        # What changed since the previous build of this model, from that build's report
+        $reportChange = Add-DATDellReportChange -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion
+        if ($reportChange.HasPrevious) { Write-DATLogEntry -Value "[Dell] Against the previous build ($($reportChange.PreviousPath)): $($reportChange.Summary)" -Severity 1 }
+        $reportPath = Export-DATDellDriverSourceReport -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion -Change $reportChange
         if ($reportPath) {
             Write-DATLogEntry -Value "[Dell] Driver source report (DCU against the support page): $reportPath" -Severity 1 -UpdateUI
-            $htmlPath = Export-DATDellDriverSourceHtml -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion -Notes @($merge.Notes) -CsvPath $reportPath
+            $htmlPath = Export-DATDellDriverSourceHtml -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion -Notes @($merge.Notes) -CsvPath $reportPath -Change $reportChange
             if ($htmlPath) { Write-DATLogEntry -Value "[Dell] The same report as a web page: $htmlPath" -Severity 1 }
         }
     }
@@ -17680,12 +17900,14 @@ function Invoke-DATDellLatestDriverPackage {
         try {
             $hw = Add-DATDellReportHardwareId -Rows $merge.Rows -DriverPack @(if ($packContent) { $packContent.Drivers }) -Components $reportComponents -SystemIds $systemSKUs
             foreach ($note in @($hw.Notes)) { Write-DATLogEntry -Value "[Dell Support] $note" -Severity $(if ($note -like '`[Warning`]*') { 2 } else { 1 }) }
-            $null = Export-DATDellDriverSourceReport -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion -Path $reportPath
+            # The extraction changed rows (an application left out, a driver taken from the pack), so the changes are worked out again
+            $reportChange = Add-DATDellReportChange -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion -ExcludePath $reportPath
+            $null = Export-DATDellDriverSourceReport -Rows $merge.Rows -Model $Model -WindowsVersion $WindowsVersion -Path $reportPath -Change $reportChange
             $idReportPath = $reportPath -replace '\.csv$', '_HardwareIds.csv'
             $null = Export-DATDellDriverSourceReport -Rows $hw.HardwareIdRows -Model $Model -WindowsVersion $WindowsVersion -Path $idReportPath
             Write-DATLogEntry -Value "[Dell] Driver source report updated with hardware IDs: $reportPath, and one row per hardware ID in $idReportPath" -Severity 1
             $null = Export-DATDellDriverSourceHtml -Rows $merge.Rows -HardwareIdRows $hw.HardwareIdRows -Model $Model -WindowsVersion $WindowsVersion `
-                -Notes @(@($merge.Notes) + @($hw.Notes)) -CsvPath $reportPath
+                -Notes @(@($merge.Notes) + @($hw.Notes)) -CsvPath $reportPath -Change $reportChange
         } catch {
             Write-DATLogEntry -Value "[Dell Support] The hardware IDs could not be added to the report: $($_.Exception.Message)" -Severity 2
         }

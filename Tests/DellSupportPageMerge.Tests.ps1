@@ -183,8 +183,8 @@ Assert-That ($kinds.Count -ge 5 -and $bad.Count -eq 0) "the three sources have t
 Assert-That (@($m2.Rows | Where-Object { $_.DCU_Id -eq 'MWN7Y' }).DCU_Type -eq 'DRVR') 'a DCU component has its type'
 $csvRows = @(ConvertTo-DATDellReportRow -Rows $m2.Rows)
 $heads = @($csvRows | ForEach-Object { ($_.PSObject.Properties.Name) -join ',' } | Select-Object -Unique)
-Assert-That ($heads.Count -eq 1 -and $heads[0] -eq "Category,Driver,Included,Included_Id,Included_Version,Included_ReleaseDate,Included_Importance,Included_Source,Included_File,Result,Match_Driver,Match_Newest,$srcColsCsv,Note") 'every row of the CSV has the same columns in the same order, and FileKey is left out'
-Assert-That (@($heads[0] -split ',' | Where-Object { $_ -notmatch '^(Category|Driver|Included|Result|Note|(Included|Match|DCU|SupportPage|DriverPack)_[A-Z][A-Za-z]+)$' }).Count -eq 0) 'every column name follows Source_Field'
+Assert-That ($heads.Count -eq 1 -and $heads[0] -eq "Category,Driver,Included,Included_Id,Included_Version,Included_ReleaseDate,Included_Importance,Included_Source,Included_File,Change,Previous_Id,Previous_Version,Result,Match_Driver,Match_Newest,$srcColsCsv,Note") 'every row of the CSV has the same columns in the same order, and FileKey is left out'
+Assert-That (@($heads[0] -split ',' | Where-Object { $_ -notmatch '^(Category|Driver|Included|Change|Result|Note|(Included|Previous|Match|DCU|SupportPage|DriverPack)_[A-Z][A-Za-z]+)$' }).Count -eq 0) 'every column name follows Source_Field'
 Assert-That ((Get-InPackage $m) -eq 'J3VXM') 'the pack does not change what is packaged'
 
 Write-Host 'A file Dell types as DRVR that is not a Dell Update Package (Latitude 5430, December 2026)'
@@ -400,7 +400,7 @@ $rr = @(ConvertTo-DATDellReportRow -Rows @(
     [pscustomobject]@{ Category = 'Video'; Driver = 'Intel'; Result = 'DCU newer - DCU kept'; Match_Driver = ''; Note = '' }
     [pscustomobject]@{ Category = 'Modem'; Driver = 'Kit'; Result = 'Not a Dell Update Package - left out'; Match_Driver = ''; Note = '' }
 ))
-Assert-That ((($rr[0].PSObject.Properties.Name) -join ',') -like 'Category,Driver,Included,Included_Id,Included_Version,Included_ReleaseDate,Included_Importance,Included_Source,Included_File,Result,Match_Driver,Match_Newest,*') 'what the package got comes right after the driver, then how it was matched'
+Assert-That ((($rr[0].PSObject.Properties.Name) -join ',') -like 'Category,Driver,Included,Included_Id,Included_Version,Included_ReleaseDate,Included_Importance,Included_Source,Included_File,Change,Previous_Id,Previous_Version,Result,Match_Driver,Match_Newest,*') 'what the package got comes right after the driver, then what changed since the previous build and how it was matched'
 Assert-That (($rr | ForEach-Object { $_.Included }) -join ',' -eq 'Yes,Yes,No,No,,Yes,No') 'Included'
 Assert-That (($rr | ForEach-Object { $_.Included_Source }) -join ',' -eq 'Support page,DCU and support page,,,,DCU,') 'Included_Source'
 $hwRow = [pscustomobject]@{ HardwareId = 'PCI\VEN_8086&DEV_51E0'; Source = 'Package'; Release_Id = 'M6WYJ'; Inf = 'heci.inf'; Inf_Version = '2603.9.4.0'; Inf_Date = '01/13/2026'; Included = 'Yes' }
