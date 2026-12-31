@@ -16,7 +16,7 @@ $real = @('Test-DATSharedDriverCacheEnabled', 'Get-DATSharedDriverCacheRoot', 'G
     'Lock-DATSharedDriverCacheEntry', 'Unlock-DATSharedDriverCacheEntry', 'Copy-DATSharedDriverCacheFile', 'Add-DATSharedDriverCacheFile', 'Get-DATSharedDriverCacheReferencePath',
     'Set-DATSharedDriverCacheReference', 'Get-DATSharedDriverCacheReference', 'Get-DATSharedDriverCacheEntry', 'Get-DATSharedDriverCacheUnused', 'Remove-DATSharedDriverCacheUnused',
     'Restore-DATSharedDriverCacheFile', 'Save-DATSharedDriverCacheFile', 'Remove-DATSharedDriverCacheFile', 'Invoke-DATSharedDriverCacheDownload', 'Get-DATVerificationHash',
-    'Get-DATSharedDriverCacheRetentionDays', 'Update-DATSharedDriverCacheReference', 'Get-DATSharedDriverCacheHPHash', 'Test-DATSharedDriverCacheHPHash', 'Get-DATHPMetaValue')
+    'Get-DATSharedDriverCacheRetentionDays', 'Update-DATSharedDriverCacheReference', 'Get-DATHPSoftPaqCvaHash', 'Test-DATHPSoftPaqCvaHash', 'Get-DATHPMetaValue')
 $tree = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $psm1), [ref]$null, [ref]$null)
 $moduleFunctions = @{}
 foreach ($f in $tree.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { $moduleFunctions[$f.Name] = $f.Extent.Text }
@@ -403,14 +403,14 @@ try {
         '170006' = @{ 'Softpaq' = @{ SoftpaqNumber = 'SP170006'; SoftPaqMD5 = ('f' * 32); SoftPaqSHA256 = (Get-Sha (Join-Path $cvaDir 'SP170006.exe')) } }
     }
     function Get-HPSoftpaqMetadata { param($Number, $MaxRetries) if (-not $script:Cva.ContainsKey("$Number")) { throw 'the CVA file was not found' }; $script:Cva["$Number"] }
-    $found = Get-DATSharedDriverCacheHPHash -Meta $script:Cva['170001']
+    $found = Get-DATHPSoftPaqCvaHash -Meta $script:Cva['170001']
     Assert-That ($found.Algorithm -eq 'SHA256' -and $found.Hash -eq (Get-Sha (Join-Path $cvaDir 'SP170001.exe'))) 'SHA256 is taken before MD5, from the Softpaq section'
-    $found = Get-DATSharedDriverCacheHPHash -Meta $script:Cva['170002']
+    $found = Get-DATHPSoftPaqCvaHash -Meta $script:Cva['170002']
     Assert-That ($found.Algorithm -eq 'MD5' -and $found.Hash -eq (& $md5 '170002')) 'MD5 when the CVA file has no SHA256'
-    Assert-That ($null -eq (Get-DATSharedDriverCacheHPHash -Meta $script:Cva['170004']) -and $null -eq (Get-DATSharedDriverCacheHPHash -Meta $null)) 'no hash in the CVA file, or no CVA file: nothing'
-    Assert-That ($null -eq (Get-DATSharedDriverCacheHPHash -Meta @{ 'Softpaq' = @{ SoftPaqSHA256 = 'not a hash'; SoftPaqMD5 = '1234' } })) 'a value that is not a hash of the right length is not used'
+    Assert-That ($null -eq (Get-DATHPSoftPaqCvaHash -Meta $script:Cva['170004']) -and $null -eq (Get-DATHPSoftPaqCvaHash -Meta $null)) 'no hash in the CVA file, or no CVA file: nothing'
+    Assert-That ($null -eq (Get-DATHPSoftPaqCvaHash -Meta @{ 'Softpaq' = @{ SoftPaqSHA256 = 'not a hash'; SoftPaqMD5 = '1234' } })) 'a value that is not a hash of the right length is not used'
     $script:Log.Clear()
-    $bad = @(Test-DATSharedDriverCacheHPHash -SoftPaqIDs @('170001', '170002', '170003', '170004', '170005', '170006', '179999') -Directory $cvaDir)
+    $bad = @(Test-DATHPSoftPaqCvaHash -SoftPaqIDs @('170001', '170002', '170003', '170004', '170005', '170006', '179999') -Directory $cvaDir)
     Assert-That (($bad -join ',') -eq 'SP170003') 'only the SoftPaq whose hash differs from its CVA file is refused'
     Assert-That (-not (Test-Path -LiteralPath (Join-Path $cvaDir 'SP170003.exe'))) 'and it is deleted, so it is neither run nor stored'
     Assert-That (@('170001', '170002', '170004', '170005', '170006' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $cvaDir "SP$_.exe")) }).Count -eq 0) 'the others are left in place'
@@ -420,7 +420,7 @@ try {
     Assert-That ($logText -match '2 \[HP\] SP170005 CVA file could not be read \(the CVA file was not found\)') 'a CVA file that cannot be read: a warning'
     Assert-That ($logText -match '1 \[HP\] CVA hash verified for 3 of 7 SoftPaq\(s\)') 'the log says how many were verified (a SoftPaq that was not downloaded is not looked up)'
     Assert-That ($logText -notmatch 'SP179999') 'a SoftPaq that is not in the folder is left alone'
-    $bad = @(Test-DATSharedDriverCacheHPHash -SoftPaqIDs @() -Directory $cvaDir)
+    $bad = @(Test-DATHPSoftPaqCvaHash -SoftPaqIDs @() -Directory $cvaDir)
     Assert-That ($bad.Count -eq 0) 'no SoftPaqs: nothing to refuse'
     # A refused SoftPaq also leaves the cache, with the call the build makes
     $hpRefused = [pscustomobject]@{ FileName = 'SP170003.exe'; Name = 'SP170003'; CacheKey = (Get-DATSharedDriverCacheKey -OEM 'HP' -Identifier '170003') }
@@ -435,8 +435,7 @@ try {
         Assert-That ($build.Text -match "$items = \`$null\s+if \(Test-DATSharedDriverCacheEnabled\) \{\s+$items = ") "$($build.Name): the items are only made when the setting is on"
         Assert-That ($build.Text -match "if \($items -and -not \`$global:DATDriverPackExplorerRun\) \{ \`$null = Save-DATSharedDriverCacheFile -Items $items ") "$($build.Name): the downloads are stored after the build's checks, and only with the setting on"
         $uses = @([regex]::Matches($build.Text, '(?m)^.*SharedDriverCache.*$') | ForEach-Object { $_.Value } | Where-Object { $_ -notmatch '^\s*#' })
-        $guarded = @($uses | Where-Object { $_ -match "if \($items" -or $_ -match 'if \(Test-DATSharedDriverCacheEnabled\)' -or $_ -match "^\s+(\`$null = Restore-|$items = |CacheKey = |\`$downloadedFileNames = Invoke-DATSharedDriverCacheDownload)" -or
-            $_ -match '^\s+(\$hpHashFailed = @\(Test-DATSharedDriverCacheHPHash |Remove-DATSharedDriverCacheFile -Items @\(\$hpCacheItems \| Where-Object \{ \$hpHashFailed -contains)' })
+        $guarded = @($uses | Where-Object { $_ -match "if \($items" -or $_ -match 'if \(Test-DATSharedDriverCacheEnabled\)' -or $_ -match "^\s+(\`$null = Restore-|$items = |CacheKey = |\`$downloadedFileNames = Invoke-DATSharedDriverCacheDownload)" })
         Assert-That ($uses.Count -ge 4 -and $uses.Count -eq $guarded.Count) "$($build.Name): every line that touches the cache is behind the setting ($($uses.Count) lines)"
     }
     Assert-That ($dell -match 'if \(\$dellCacheItems\) \{\s+\$downloadedFileNames = Invoke-DATSharedDriverCacheDownload -Items \$dellCacheItems -DestinationDirectory \$dupDir' -and $dell -match '\} else \{\s+\$downloadedFileNames = Invoke-DATConcurrentDriverDownload -Items \$dellDownloadItems') 'Dell: the cache in front of the downloader with the setting on, the downloader as it was with it off'
@@ -449,9 +448,9 @@ try {
         $at = $build.Text.IndexOf($line)
         Assert-That ($at -gt 0 -and $at -lt $build.Text.IndexOf($build.Gate) -and $at -lt $build.Text.IndexOf('update cadence for $Model')) "$($build.Name): the model's list is marked as used before the build can end early, and only with the setting on"
     }
-    $hashAt = $hp.IndexOf('$hpHashFailed = @(Test-DATSharedDriverCacheHPHash -SoftPaqIDs $successfulIDs -Directory $HPTempDirectory)')
+    $hashAt = $hp.IndexOf('$hpHashFailed = @(Test-DATHPSoftPaqCvaHash -SoftPaqIDs $successfulIDs -Directory $HPTempDirectory)')
     Assert-That ($hashAt -gt $hp.IndexOf('HP SoftPaq signature check failed for $Model') -and $hashAt -lt $hp.IndexOf('Step 2c: Scan every SoftPaq with Defender') -and $hashAt -lt $hp.IndexOf('Save-DATSharedDriverCacheFile -Items $hpCacheItems')) 'HP: the CVA hash is compared after the signature check, before the Defender scan and before anything is stored or run'
-    Assert-That ($hp -match 'if \(\$hpCacheItems\) \{\s+\$hpHashFailed = @\(Test-DATSharedDriverCacheHPHash [^\n]+\s+if \(\$hpHashFailed\.Count -gt 0\) \{\s+Remove-DATSharedDriverCacheFile -Items @\(\$hpCacheItems \| Where-Object \{ \$hpHashFailed -contains \$_\.Name \}\)[^\n]+\s+Write-DATLogEntry [^\n]+\s+throw "HP SoftPaq hash check failed for \$Model') 'HP: only with the setting on, and a SoftPaq that fails is removed from the cache and stops the model'
+    Assert-That ($hp -match '(?m)^            \$hpHashFailed = @\(Test-DATHPSoftPaqCvaHash [^\n]+\s+if \(\$hpHashFailed\.Count -gt 0\) \{\s+if \(\$hpCacheItems\) \{ Remove-DATSharedDriverCacheFile -Items @\(\$hpCacheItems \| Where-Object \{ \$hpHashFailed -contains \$_\.Name \}\)[^\n]+\s+Write-DATLogEntry [^\n]+\s+throw "HP SoftPaq hash check failed for \$Model') 'HP: the comparison is the build''s own (with the cache on or off), and with the cache on a SoftPaq that fails is removed from the cache before the model stops'
 
     Write-Host 'The window: the setting and the retention time in Common Settings'
     $uiDir = Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'Driver Automation Tool') 'UI'

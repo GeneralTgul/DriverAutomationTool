@@ -2951,6 +2951,67 @@ function Get-DATHPMetaValue {
     return $null
 }
 
+function Get-DATHPSoftPaqCvaHash {
+    <#
+    .SYNOPSIS
+        Returns the hash HP publishes for a SoftPaq in its CVA file, from the metadata HPCMSL reads
+        (Get-HPSoftpaqMetadata): an object with Hash and Algorithm, SHA256 before MD5, or $null
+        when the CVA file has neither.
+    #>
+    [CmdletBinding()]
+    param ($Meta)
+    foreach ($candidate in @(@{ Algorithm = 'SHA256'; Keys = @('SoftPaqSHA256'); Length = 64 }, @{ Algorithm = 'MD5'; Keys = @('SoftPaqMD5'); Length = 32 })) {
+        $value = "$(Get-DATHPMetaValue -Meta $Meta -Keys $candidate.Keys)" -replace '[\s:-]', ''
+        if ($value -match "^[0-9a-fA-F]{$($candidate.Length)}$") { return [pscustomobject]@{ Hash = $value.ToUpperInvariant(); Algorithm = $candidate.Algorithm } }
+    }
+    return $null
+}
+
+function Test-DATHPSoftPaqCvaHash {
+    <#
+    .SYNOPSIS
+        Compares downloaded HP SoftPaqs with the hash in their CVA files. Returns the names
+        (SP<number>) of those that do not match; they are deleted, so they are never run.
+    .DESCRIPTION
+        HP's catalog carries no hash, and HPCMSL's download does not compare the one in the CVA
+        file, so without this a SoftPaq is only checked for HP's signature. A SoftPaq whose CVA
+        file cannot be read or has no hash, or whose hash cannot be computed (MD5 on a FIPS host),
+        is left to the signature check alone, with a warning.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$SoftPaqIDs,
+        [Parameter(Mandatory)][string]$Directory
+    )
+    $mismatched = [System.Collections.Generic.List[string]]::new()
+    $verified = 0
+    foreach ($spId in @($SoftPaqIDs)) {
+        $file = Join-Path -Path $Directory -ChildPath "SP$spId.exe"
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+        $expected = $null
+        try { $expected = Get-DATHPSoftPaqCvaHash -Meta (Get-HPSoftpaqMetadata -Number $spId -MaxRetries 3) } catch {
+            Write-DATLogEntry -Value "[HP] SP$spId CVA file could not be read ($($_.Exception.Message)) -- its hash is not compared" -Severity 2
+            continue
+        }
+        if ($null -eq $expected) {
+            Write-DATLogEntry -Value "[HP] SP$spId CVA file has no hash -- only HP's signature is checked" -Severity 2
+            continue
+        }
+        $actual = Get-DATVerificationHash -FilePath $file -Algorithm $expected.Algorithm
+        if (-not $actual) {
+            Write-DATLogEntry -Value "[HP] SP$spId $($expected.Algorithm) hash could not be computed -- only HP's signature is checked" -Severity 2
+            continue
+        }
+        if ($actual -ieq $expected.Hash) { $verified++; continue }
+        Write-DATLogEntry -Value "[HP] SP$spId does not match the hash in its CVA file ($($expected.Algorithm) $actual, HP says $($expected.Hash))" -Severity 3
+        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+        $mismatched.Add("SP$spId")
+    }
+    Write-DATLogEntry -Value "[HP] CVA hash verified for $verified of $(@($SoftPaqIDs).Count) SoftPaq(s)" -Severity 1
+    return $mismatched.ToArray()
+}
+
 function Sort-DATCanonicalObjects {
     <#
     .SYNOPSIS
@@ -14459,67 +14520,6 @@ function Remove-DATSharedDriverCacheFile {
     }
 }
 
-function Get-DATSharedDriverCacheHPHash {
-    <#
-    .SYNOPSIS
-        Returns the hash HP publishes for a SoftPaq in its CVA file, from the metadata HPCMSL reads
-        (Get-HPSoftpaqMetadata): an object with Hash and Algorithm, SHA256 before MD5, or $null
-        when the CVA file has neither.
-    #>
-    [CmdletBinding()]
-    param ($Meta)
-    foreach ($candidate in @(@{ Algorithm = 'SHA256'; Keys = @('SoftPaqSHA256'); Length = 64 }, @{ Algorithm = 'MD5'; Keys = @('SoftPaqMD5'); Length = 32 })) {
-        $value = "$(Get-DATHPMetaValue -Meta $Meta -Keys $candidate.Keys)" -replace '[\s:-]', ''
-        if ($value -match "^[0-9a-fA-F]{$($candidate.Length)}$") { return [pscustomobject]@{ Hash = $value.ToUpperInvariant(); Algorithm = $candidate.Algorithm } }
-    }
-    return $null
-}
-
-function Test-DATSharedDriverCacheHPHash {
-    <#
-    .SYNOPSIS
-        Compares HP SoftPaqs with the hash in their CVA files. Returns the names (SP<number>) of
-        those that do not match; they are deleted, so they are neither run nor stored in the cache.
-    .DESCRIPTION
-        HP's catalog carries no hash, and HPCMSL's download does not compare the one in the CVA
-        file, so without this a SoftPaq is only checked for HP's signature. A SoftPaq whose CVA
-        file cannot be read or has no hash, or whose hash cannot be computed (MD5 on a FIPS host),
-        is left to the signature check alone, with a warning.
-    #>
-    [CmdletBinding()]
-    [OutputType([string[]])]
-    param (
-        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$SoftPaqIDs,
-        [Parameter(Mandatory)][string]$Directory
-    )
-    $mismatched = [System.Collections.Generic.List[string]]::new()
-    $verified = 0
-    foreach ($spId in @($SoftPaqIDs)) {
-        $file = Join-Path -Path $Directory -ChildPath "SP$spId.exe"
-        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
-        $expected = $null
-        try { $expected = Get-DATSharedDriverCacheHPHash -Meta (Get-HPSoftpaqMetadata -Number $spId -MaxRetries 3) } catch {
-            Write-DATLogEntry -Value "[HP] SP$spId CVA file could not be read ($($_.Exception.Message)) -- its hash is not compared" -Severity 2
-            continue
-        }
-        if ($null -eq $expected) {
-            Write-DATLogEntry -Value "[HP] SP$spId CVA file has no hash -- only HP's signature is checked" -Severity 2
-            continue
-        }
-        $actual = Get-DATVerificationHash -FilePath $file -Algorithm $expected.Algorithm
-        if (-not $actual) {
-            Write-DATLogEntry -Value "[HP] SP$spId $($expected.Algorithm) hash could not be computed -- only HP's signature is checked" -Severity 2
-            continue
-        }
-        if ($actual -ieq $expected.Hash) { $verified++; continue }
-        Write-DATLogEntry -Value "[HP] SP$spId does not match the hash in its CVA file ($($expected.Algorithm) $actual, HP says $($expected.Hash))" -Severity 3
-        Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
-        $mismatched.Add("SP$spId")
-    }
-    Write-DATLogEntry -Value "[HP] CVA hash verified for $verified of $(@($SoftPaqIDs).Count) SoftPaq(s)" -Severity 1
-    return $mismatched.ToArray()
-}
-
 function Invoke-DATSharedDriverCacheDownload {
     <#
     .SYNOPSIS
@@ -17558,14 +17558,13 @@ New-HPDriverPack -Platform "$PlatformID" -Os "$HPOS" -OSVer "$WindowsBuild" -For
                 Write-DATLogEntry -Value "[HP] Refusing to run $($unsignedSoftPaqs.Count) SoftPaq(s) not signed by HP: $($unsignedSoftPaqs -join ', '). They were deleted without being run; the next build downloads them again." -Severity 3
                 throw "HP SoftPaq signature check failed for $Model -- $($unsignedSoftPaqs -join ', ') not signed by HP"
             }
-            # With the shared driver cache on, every SoftPaq is also compared with the hash in HP's CVA file
-            if ($hpCacheItems) {
-                $hpHashFailed = @(Test-DATSharedDriverCacheHPHash -SoftPaqIDs $successfulIDs -Directory $HPTempDirectory)
-                if ($hpHashFailed.Count -gt 0) {
-                    Remove-DATSharedDriverCacheFile -Items @($hpCacheItems | Where-Object { $hpHashFailed -contains $_.Name }) -OEM 'HP' -TempDirectory $TempDirectory
-                    Write-DATLogEntry -Value "[HP] Refusing to run $($hpHashFailed.Count) SoftPaq(s) that do not match the hash in HP's CVA file: $($hpHashFailed -join ', '). They were deleted without being run; the next build downloads them again." -Severity 3
-                    throw "HP SoftPaq hash check failed for $Model -- $($hpHashFailed -join ', ') do not match HP's CVA file"
-                }
+            # Each SoftPaq is also compared with the hash HP publishes in its CVA file (SoftPaqSHA256,
+            # or SoftPaqMD5), which neither HPCMSL's download nor the signature check above does.
+            $hpHashFailed = @(Test-DATHPSoftPaqCvaHash -SoftPaqIDs $successfulIDs -Directory $HPTempDirectory)
+            if ($hpHashFailed.Count -gt 0) {
+                if ($hpCacheItems) { Remove-DATSharedDriverCacheFile -Items @($hpCacheItems | Where-Object { $hpHashFailed -contains $_.Name }) -OEM 'HP' -TempDirectory $TempDirectory }
+                Write-DATLogEntry -Value "[HP] Refusing to run $($hpHashFailed.Count) SoftPaq(s) that do not match the hash in HP's CVA file: $($hpHashFailed -join ', '). They were deleted without being run; the next build downloads them again." -Severity 3
+                throw "HP SoftPaq hash check failed for $Model -- $($hpHashFailed -join ', ') do not match HP's CVA file"
             }
 
             # -- Step 2c: Scan every SoftPaq with Defender before any of them runs --
