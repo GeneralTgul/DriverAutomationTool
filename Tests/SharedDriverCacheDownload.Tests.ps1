@@ -7,8 +7,9 @@
     models share is downloaded once and both get it, a damaged file in the cache is found and
     downloaded again, the cleanup removes only what no model uses, emptying the temp folder leaves
     the cache, a model that has not been built for the retention time stops counting while a
-    build that ends early as unchanged still counts, two processes at once do not damage it, and
-    with the setting off nothing changes.
+    build that ends early as unchanged still counts, a size limit removes the DUPs used longest
+    ago and never the build's own, two processes at once do not damage it, and with the setting
+    off nothing changes.
     Plain PowerShell, no Pester needed. Runs in Windows PowerShell 5.1 and PowerShell 7:
         powershell -NoProfile -File .\Tests\SharedDriverCacheDownload.Tests.ps1
     With -BaselineModule <path to another DriverAutomationToolCore.psm1>, for example upstream's,
@@ -332,6 +333,47 @@ try {
     $null = Invoke-TestBuild '0CB1'
     Assert-That ((& $dupsInCache).Count -eq 3) 'the setting 0: a model counts however long ago it was built'
     $global:TestRegistry = [pscustomobject]@{ RunningState = ''; SharedDriverCache = 1 }
+
+    Write-Host 'A size limit: the DUPs used longest ago are removed when the cache is above it'
+    $realMaxSize = ${function:Get-DATSharedDriverCacheMaxSizeGB}
+    # The setting is in whole GB and the test's DUPs are 2 kB each, so the limit is given in bytes here
+    function Get-DATSharedDriverCacheMaxSizeGB { $global:TestMaxBytes / 1GB }
+    $dupBytes = (Get-Item -LiteralPath (Join-Path $global:TestSource $shared.File)).Length
+    $manifestOf = { param($id) Join-Path (Join-Path (Join-Path (Join-Path $global:TestRoot 'Out') $id) 'Extracted') 'DATDriverManifest.json' }
+    $global:TestMaxBytes = 0
+    $null = Invoke-TestBuild '0CB0'
+    $log = Invoke-TestBuild '0CB1'
+    Assert-That ((& $dupsInCache).Count -eq 3 -and -not ($log -match 'size limit')) 'no limit: the cache holds the three DUPs of the two models, and the log does not mention a limit'
+    $global:TestMaxBytes = [int]($dupBytes * 2.5)
+    Set-ListAge '0CB0' 5
+    $before = @{} + $global:TestFetched
+    $log = Invoke-TestBuild '0CB1'
+    $inCache = & $dupsInCache
+    Assert-That ($inCache.Count -eq 2 -and $inCache -contains "SHAR1/$($shared.File)" -and $inCache -contains "CHP01/$($chipset.File)") 'a limit that holds two of the three DUPs: the DUP only the other model uses, built 5 days ago, is removed; the DUP both use and the built model''s own stay'
+    Assert-That (($log -join "`n") -match "above the size limit of .* removed the 1 file\(s\) used longest ago, .* \(Dell/AUD02/$([regex]::Escape($audioNew.File))\)") 'the log says which file was removed and why'
+    if ($canLink) { Assert-That (($log -join "`n") -match 'is still on the disk through hard links in the models'' download folders') 'and that its space is still held by the hard link in the other model''s folder' }
+    $inModel = Join-Path (Get-DupFolder '0CB0') $audioNew.File
+    Assert-That ((Test-Path -LiteralPath $inModel) -and (Get-Sha $inModel) -eq (Get-Sha (Join-Path $global:TestSource $audioNew.File)) -and (Test-Path -LiteralPath (& $listOf '0CB0'))) 'the file in the other model''s own folder is intact, and the model still has its list'
+    Assert-That ($global:TestFetched[$shared.File] -eq $before[$shared.File] -and $global:TestFetched[$chipset.File] -eq $before[$chipset.File] -and (Test-Path -LiteralPath (& $manifestOf '0CB1')) -and -not ($log -match '^3 |^FAILURE')) 'the build itself took both its DUPs from the cache and built its package, without an error'
+    $before = @{} + $global:TestFetched
+    $log = Invoke-TestBuild '0CB0'
+    $inCache = & $dupsInCache
+    Assert-That ($inCache.Count -eq 2 -and $inCache -contains "SHAR1/$($shared.File)" -and $inCache -contains "AUD02/$($audioNew.File)") 'when the other model is built, its DUP is stored again and the first model''s own DUP, now the oldest, is removed'
+    Assert-That ($global:TestFetched[$shared.File] -eq $before[$shared.File] -and (Test-Path -LiteralPath (& $manifestOf '0CB0')) -and -not ($log -match '^3 |^FAILURE')) 'the DUP both use is never downloaded again, and the package is built'
+    $global:TestMaxBytes = [int]($dupBytes * 1.5)
+    $log = Invoke-TestBuild '0CB1'
+    $inCache = & $dupsInCache
+    Assert-That ($inCache.Count -eq 2 -and $inCache -contains "SHAR1/$($shared.File)" -and $inCache -contains "CHP01/$($chipset.File)") 'a limit below what the model being built needs: its two DUPs stay in the cache during the build, the other model''s goes'
+    Assert-That (($log -join "`n") -match '2 \[Cache\] Shared driver cache: .* is left, above the size limit of .* belongs to the model being built and is kept' -and (Test-Path -LiteralPath (& $manifestOf '0CB1')) -and -not ($log -match '^3 |^FAILURE')) 'the log warns that the cache is still above the limit, and the package is built'
+    $global:TestMaxBytes = [int]($dupBytes / 2)
+    Get-ChildItem -LiteralPath $global:TempDirectory -Force | Remove-Item -Recurse -Force
+    $log = Invoke-TestBuild '0CB1'
+    Assert-That ((& $dupsInCache).Count -eq 0 -and (($log -join "`n") -match "$([regex]::Escape($chipset.File)) \(.*\) is larger than the size limit of the cache \(.*\) -- it is not stored")) 'a limit smaller than one DUP: nothing is stored or left in the cache, and the log says so'
+    Assert-That ((Test-Path -LiteralPath (Join-Path (Get-DupFolder '0CB1') $shared.File)) -and (Test-Path -LiteralPath (& $manifestOf '0CB1')) -and -not ($log -match '^3 |^FAILURE')) 'the build has its own files and builds the package all the same'
+    $global:TestMaxBytes = 0
+    $null = Invoke-TestBuild '0CB0'; $null = Invoke-TestBuild '0CB1'
+    Assert-That ((& $dupsInCache).Count -eq 3) 'the limit taken away: the cache holds all three DUPs again'
+    Set-Item -Path function:Get-DATSharedDriverCacheMaxSizeGB -Value $realMaxSize
 
     Write-Host 'Two processes at once do not damage the cache'
     $workerRoot = Join-Path $testRoot 'workers'

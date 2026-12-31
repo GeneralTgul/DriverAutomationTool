@@ -3,9 +3,10 @@
     a file per OEM, the integrity check, hard link or copy, storing a file, the models' lists of
     files, the cleanup and the lock. Then the two calls an HP SoftPaqs build makes (take from the
     cache before the downloads, store after the checks), the call a Dell or Lenovo build makes, the
-    list of a model that is no longer built (it stops counting after the retention time), the
-    comparison of an HP SoftPaq with the hash in its CVA file, that the three builds call them, and
-    the two settings in the window (Common Settings).
+    list of a model that is no longer built (it stops counting after the retention time, any
+    number of days), the largest size of the cache (above it the files used longest ago are
+    removed), that a SoftPaq refused by the HP build's comparison with its CVA file leaves the
+    cache, that the three builds call them, and the three settings in the window (Common Settings).
     Plain PowerShell, no Pester needed. Runs in Windows PowerShell 5.1 and PowerShell 7:
         powershell -NoProfile -File .\Tests\SharedDriverCache.Tests.ps1
     Nothing is downloaded: the files are a few made-up bytes.
@@ -16,7 +17,8 @@ $real = @('Test-DATSharedDriverCacheEnabled', 'Get-DATSharedDriverCacheRoot', 'G
     'Lock-DATSharedDriverCacheEntry', 'Unlock-DATSharedDriverCacheEntry', 'Copy-DATSharedDriverCacheFile', 'Add-DATSharedDriverCacheFile', 'Get-DATSharedDriverCacheReferencePath',
     'Set-DATSharedDriverCacheReference', 'Get-DATSharedDriverCacheReference', 'Get-DATSharedDriverCacheEntry', 'Get-DATSharedDriverCacheUnused', 'Remove-DATSharedDriverCacheUnused',
     'Restore-DATSharedDriverCacheFile', 'Save-DATSharedDriverCacheFile', 'Remove-DATSharedDriverCacheFile', 'Invoke-DATSharedDriverCacheDownload', 'Get-DATVerificationHash',
-    'Get-DATSharedDriverCacheRetentionDays', 'Update-DATSharedDriverCacheReference', 'Get-DATHPSoftPaqCvaHash', 'Test-DATHPSoftPaqCvaHash', 'Get-DATHPMetaValue')
+    'Get-DATSharedDriverCacheRetentionDays', 'Update-DATSharedDriverCacheReference', 'Get-DATHPSoftPaqCvaHash', 'Test-DATHPSoftPaqCvaHash', 'Get-DATHPMetaValue',
+    'Get-DATSharedDriverCacheMaxSizeGB', 'Remove-DATSharedDriverCacheOversize')
 $tree = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $psm1), [ref]$null, [ref]$null)
 $moduleFunctions = @{}
 foreach ($f in $tree.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { $moduleFunctions[$f.Name] = $f.Extent.Text }
@@ -310,7 +312,8 @@ try {
     Write-Host 'The retention setting: 90 days by default'
     $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1 }
     Assert-That ((Get-DATSharedDriverCacheRetentionDays) -eq 90) 'no value: 90 days'
-    foreach ($case in @(@{ Value = 30; Want = 30 }, @{ Value = '180'; Want = 180 }, @{ Value = 0; Want = 0 }, @{ Value = -5; Want = 90 }, @{ Value = 'soon'; Want = 90 }, @{ Value = ''; Want = 90 })) {
+    foreach ($case in @(@{ Value = 30; Want = 30 }, @{ Value = '180'; Want = 180 }, @{ Value = 0; Want = 0 }, @{ Value = -5; Want = 90 }, @{ Value = 'soon'; Want = 90 }, @{ Value = ''; Want = 90 },
+        @{ Value = 1; Want = 1 }, @{ Value = 45; Want = 45 }, @{ Value = '7'; Want = 7 }, @{ Value = 3650; Want = 3650 }, @{ Value = '4.5'; Want = 90 })) {
         $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1; SharedDriverCacheRetentionDays = $case.Value }
         Assert-That ((Get-DATSharedDriverCacheRetentionDays) -eq $case.Want) "value '$($case.Value)': $($case.Want)$(if ($case.Want -eq 0) { ' (lists never expire)' })"
     }
@@ -390,6 +393,152 @@ try {
     $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1 }
     $global:TempDirectory = $temp
 
+    Write-Host 'The size limit: none by default'
+    $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1 }
+    Assert-That ((Get-DATSharedDriverCacheMaxSizeGB) -eq 0) 'no value: 0, no limit'
+    foreach ($case in @(@{ Value = 20; Want = 20 }, @{ Value = '250'; Want = 250 }, @{ Value = 0; Want = 0 }, @{ Value = -1; Want = 0 }, @{ Value = 'big'; Want = 0 }, @{ Value = '1.5'; Want = 0 }, @{ Value = ''; Want = 0 })) {
+        $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1; SharedDriverCacheMaxSizeGB = $case.Value }
+        Assert-That ((Get-DATSharedDriverCacheMaxSizeGB) -eq $case.Want) "value '$($case.Value)': $($case.Want)$(if ($case.Want -eq 0) { ' (no limit)' } else { ' GB' })"
+    }
+    $global:RegPath = ''
+    Assert-That ((Get-DATSharedDriverCacheMaxSizeGB) -eq 0) 'no registry path: no limit'
+    $global:RegPath = 'HKLM:\SOFTWARE\DriverAutomationTool'
+    $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1 }
+
+    Write-Host 'The size limit: the files used longest ago are removed first'
+    $big = Join-Path $root 'Size'
+    function New-SizedFile([string]$OEM, [string]$Key, [int]$Bytes) {
+        $path = Get-DATSharedDriverCachePath -Root $big -OEM $OEM -Key $Key -FileName "$Key.EXE"
+        New-Item -Path (Split-Path $path -Parent) -ItemType Directory -Force | Out-Null
+        [System.IO.File]::WriteAllBytes($path, [byte[]]::new($Bytes))
+        Set-Content -LiteralPath "$path.cacheinfo.json" -Value '{}' -Encoding ASCII
+    }
+    function Set-SizeListAge([string]$OEM, [string]$ModelKey, [double]$Days) {
+        $path = Get-DATSharedDriverCacheReferencePath -Root $big -OEM $OEM -ModelKey $ModelKey
+        $list = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        Set-Content -LiteralPath $path -Encoding UTF8 -Value ([ordered]@{ model = "$($list.model)"; updated = (Get-Date).AddDays(-$Days).ToString('o'); files = @($list.files | ForEach-Object { "$_" }) } | ConvertTo-Json -Depth 4)
+    }
+    # 2100 bytes: model A (built 30 days ago) has A1 and SH, model B (10 days ago) has SH and B1, model C (being
+    # built) has C1, an HP model (20 days ago) has sp1, and UNUSED is in no list
+    function New-SizeCache {
+        if (Test-Path -LiteralPath $big) { Remove-Item -LiteralPath $big -Recurse -Force }
+        New-SizedFile 'Dell' 'A1' 400; New-SizedFile 'Dell' 'SH' 300; New-SizedFile 'Dell' 'B1' 500; New-SizedFile 'Dell' 'C1' 600; New-SizedFile 'Dell' 'UNUSED' 100; New-SizedFile 'HP' 'sp1' 200
+        Set-DATSharedDriverCacheReference -Root $big -OEM 'Dell' -ModelKey 'Dell|A' -Entries @('A1/A1.EXE', 'SH/SH.EXE'); Set-SizeListAge 'Dell' 'Dell|A' 30
+        Set-DATSharedDriverCacheReference -Root $big -OEM 'Dell' -ModelKey 'Dell|B' -Entries @('SH/SH.EXE', 'B1/B1.EXE'); Set-SizeListAge 'Dell' 'Dell|B' 10
+        Set-DATSharedDriverCacheReference -Root $big -OEM 'Dell' -ModelKey 'Dell|C' -Entries @('C1/C1.EXE')
+        Set-DATSharedDriverCacheReference -Root $big -OEM 'HP' -ModelKey 'HP|H' -Entries @('sp1/sp1.EXE'); Set-SizeListAge 'HP' 'HP|H' 20
+        $script:Log.Clear()
+    }
+    function Get-SizeCache { @(Get-CacheFiles $big | Where-Object { $_ -like '*.EXE' } | ForEach-Object { ($_ -split '/')[1] }) -join ',' }
+    New-SizeCache
+    $used = (Get-DATSharedDriverCacheReference -Root $big -OEM 'Dell').LastUsed
+    Assert-That ([math]::Abs(((Get-Date).ToUniversalTime() - $used['SH/SH.EXE']).TotalDays - 10) -lt 0.01 -and [math]::Abs(((Get-Date).ToUniversalTime() - $used['A1/A1.EXE']).TotalDays - 30) -lt 0.01) 'a file was last used when a build of a model that has it last started: the newest of the lists that have it'
+    Assert-That (-not $used.ContainsKey('UNUSED/UNUSED.EXE') -and $used.ContainsKey('sh/sh.exe')) 'a file in no list has no date (case does not matter)'
+    Assert-That (@(Remove-DATSharedDriverCacheOversize -Root $big -MaxBytes 0).Count -eq 0 -and @(Remove-DATSharedDriverCacheOversize -Root $big).Count -eq 0 -and (Get-SizeCache) -eq 'A1,B1,C1,SH,UNUSED,sp1') 'no limit (0, or no setting): nothing is removed'
+    Assert-That (@(Remove-DATSharedDriverCacheOversize -Root $big -MaxBytes 2100).Count -eq 0 -and $script:Log.Count -eq 0) 'a cache that is exactly as large as the limit is left alone, and nothing is logged'
+    $gone = @(Remove-DATSharedDriverCacheOversize -Root $big -MaxBytes 1500)
+    Assert-That (($gone -join ',') -eq 'Dell/UNUSED/UNUSED.EXE,Dell/A1/A1.EXE,HP/sp1/sp1.EXE') '2100 bytes and a limit of 1500: the file in no list goes first, then the one used 30 days ago, then the one used 20 days ago (another OEM), and no more'
+    Assert-That ((Get-SizeCache) -eq 'B1,C1,SH') 'the file the old model shares with a newer one stays: it was used 10 days ago'
+    Assert-That (-not (Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $big 'Dell') 'A1') 'A1.EXE.cacheinfo.json'))) 'the note beside a removed file is removed too'
+    Assert-That (($script:Log -join "`n") -match '1 \[Cache\] Shared driver cache: above the size limit of 0[.,]00 GB -- removed the 3 file\(s\) used longest ago, 0[.,]00 GB \(Dell/UNUSED/UNUSED\.EXE, Dell/A1/A1\.EXE, HP/sp1/sp1\.EXE\)\. A model that still uses one downloads it again at its next build\.') 'the log says what was removed and why'
+    Assert-That (-not ($script:Log -match 'hard links') -and -not ($script:Log -match 'is left, above')) 'nothing about hard links or a cache still above the limit when neither applies'
+    Assert-That ((Test-Path -LiteralPath (Get-DATSharedDriverCacheReferencePath -Root $big -OEM 'Dell' -ModelKey 'Dell|A'))) 'the model''s list stays: it still counts, and downloads the file again at its next build'
+    New-SizeCache
+    $gone = @(Remove-DATSharedDriverCacheOversize -Root $big -MaxBytes 700 -KeepOEM 'Dell' -Keep @('C1/C1.EXE'))
+    Assert-That ((Get-SizeCache) -eq 'C1' -and $gone.Count -eq 5 -and $gone[3] -eq 'Dell/B1/B1.EXE' -and $gone[4] -eq 'Dell/SH/SH.EXE') 'a limit of 700: everything older goes, oldest first (two used at the same time go in name order), and the file of the build that is running stays'
+    New-SizeCache
+    $gone = @(Remove-DATSharedDriverCacheOversize -Root $big -MaxBytes 1000 -KeepOEM 'Dell' -Keep @('C1/C1.EXE', 'B1/B1.EXE', 'SH/SH.EXE'))
+    Assert-That ((Get-SizeCache) -eq 'B1,C1,SH' -and $gone.Count -eq 3) 'the files of the build that is running are larger than the limit together (1400 over 1000): they all stay, the rest goes'
+    Assert-That (($script:Log -join "`n") -match '2 \[Cache\] Shared driver cache: 0[.,]00 GB is left, above the size limit of 0[.,]00 GB -- 0[.,]00 GB belongs to the model being built and is kept') 'and the log warns that the cache is still above the limit, and why'
+    New-SizeCache
+    $gone = @(Remove-DATSharedDriverCacheOversize -Root $big -MaxBytes 1900 -KeepOEM 'Dell' -Keep @('A1/A1.EXE'))
+    Assert-That (($gone -join ',') -eq 'Dell/UNUSED/UNUSED.EXE,HP/sp1/sp1.EXE' -and (Get-SizeCache) -eq 'A1,B1,C1,SH') 'the oldest file is passed over when the running build uses it, and the next oldest goes instead'
+    New-SizeCache
+    $gone = @(Remove-DATSharedDriverCacheOversize -Root $big -MaxBytes 1900 -KeepOEM 'HP' -Keep @('A1/A1.EXE'))
+    Assert-That (($gone -join ',') -eq 'Dell/UNUSED/UNUSED.EXE,Dell/A1/A1.EXE') 'the files to keep are those of the OEM that is being built: the same name under another OEM is not kept'
+    New-SizeCache
+    $gone = @(Remove-DATSharedDriverCacheOversize -Root $big -MaxBytes 500 -KeepOEM 'Dell' -Keep @('C1/C1.EXE'))
+    Assert-That ((Get-SizeCache) -eq '' -and $gone -contains 'Dell/C1/C1.EXE') 'one file larger than the whole limit (600 over 500) is removed even when the running build uses it'
+    New-SizeCache
+    $held = Lock-DATSharedDriverCacheEntry -Directory (Join-Path (Join-Path $big 'Dell') 'A1')
+    $gone = @(Remove-DATSharedDriverCacheOversize -Root $big -MaxBytes 1500)
+    Unlock-DATSharedDriverCacheEntry -Lock $held
+    Assert-That (($gone -join ',') -eq 'Dell/UNUSED/UNUSED.EXE,HP/sp1/sp1.EXE,Dell/B1/B1.EXE' -and (Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $big 'Dell') 'A1') 'A1.EXE'))) 'a file another build holds the lock of is left alone, and the next oldest goes instead'
+    New-SizeCache
+    Set-Content -LiteralPath (Get-DATSharedDriverCacheReferencePath -Root $big -OEM 'HP' -ModelKey 'HP|H') -Value '{ not json' -Encoding ASCII
+    $gone = @(Remove-DATSharedDriverCacheOversize -Root $big -MaxBytes 100)
+    Assert-That ($gone.Count -eq 0 -and (Get-SizeCache) -eq 'A1,B1,C1,SH,UNUSED,sp1' -and (($script:Log -join "`n") -match '2 \[Cache\] Shared driver cache: a model''s list of files could not be read -- the size limit is not applied this run')) 'a list that cannot be read (any OEM): nothing is removed, with a warning'
+    New-SizeCache
+    Set-Content -LiteralPath (Get-DATSharedDriverCacheReferencePath -Root $big -OEM 'Dell' -ModelKey 'Dell|A') -Encoding UTF8 -Value '{ "model": "Dell|A", "files": [ "A1/A1.EXE" ] }'
+    $gone = @(Remove-DATSharedDriverCacheOversize -Root $big -MaxBytes 1000)
+    Assert-That ((Get-SizeCache) -eq 'A1,C1' -and $gone -notcontains 'Dell/A1/A1.EXE' -and $gone[0] -eq 'Dell/UNUSED/UNUSED.EXE') 'a list without a date counts as used now: its file stays while older files are enough'
+    # A file a model's download folder still links to: removing it from the cache frees nothing yet
+    New-SizeCache
+    $modelDups = Join-Path (Join-Path $root 'SizeTemp') 'DUPs'
+    $how = Copy-DATSharedDriverCacheFile -SourcePath (Join-Path (Join-Path (Join-Path $big 'Dell') 'A1') 'A1.EXE') -Destination (Join-Path $modelDups 'A1.EXE')
+    $gone = @(Remove-DATSharedDriverCacheOversize -Root $big -MaxBytes 1500)
+    Assert-That (($gone -join ',') -eq 'Dell/UNUSED/UNUSED.EXE,Dell/A1/A1.EXE,HP/sp1/sp1.EXE' -and (Get-Item -LiteralPath (Join-Path $modelDups 'A1.EXE')).Length -eq 400) 'a file that is linked into a model''s download folder is removed from the cache like any other, and the model''s own file is untouched'
+    if ($canLink) {
+        Assert-That ($how -eq 'HardLink' -and (($script:Log -join "`n") -match '1 \[Cache\] Shared driver cache: 0[.,]00 GB of that is still on the disk through hard links in the models'' download folders, and is freed when those folders are cleaned')) 'the log says that its disk space is not freed until the hard link in the model''s folder is gone'
+        Assert-That ("$((Get-Item -LiteralPath (Join-Path $modelDups 'A1.EXE')).LinkType)" -ne 'HardLink') 'the model''s file is then the only name of the file'
+    } else {
+        Assert-That (-not ($script:Log -match 'hard links')) 'a copy in the model''s folder: nothing is said about hard links'
+    }
+    # The numbers in the log, with files large enough to show: 3 MB removed of which 2 MB still linked
+    if (Test-Path -LiteralPath $big) { Remove-Item -LiteralPath $big -Recurse -Force }
+    New-SizedFile 'Dell' 'M1' 2MB; New-SizedFile 'Dell' 'M2' 1MB; New-SizedFile 'Dell' 'M3' 11MB
+    Set-DATSharedDriverCacheReference -Root $big -OEM 'Dell' -ModelKey 'Dell|A' -Entries @('M1/M1.EXE', 'M2/M2.EXE'); Set-SizeListAge 'Dell' 'Dell|A' 30
+    Set-DATSharedDriverCacheReference -Root $big -OEM 'Dell' -ModelKey 'Dell|C' -Entries @('M3/M3.EXE')
+    $how = Copy-DATSharedDriverCacheFile -SourcePath (Join-Path (Join-Path (Join-Path $big 'Dell') 'M1') 'M1.EXE') -Destination (Join-Path $modelDups 'M1.EXE')
+    $script:Log.Clear()
+    $gone = @(Remove-DATSharedDriverCacheOversize -Root $big -MaxBytes 11MB)
+    $logText = $script:Log -join "`n"
+    Assert-That ($gone.Count -eq 2 -and $logText -match 'above the size limit of 0[.,]01 GB -- removed the 2 file\(s\) used longest ago, 0[.,]00 GB') 'the sizes in the log are in GB with two decimals'
+    if ($canLink) { Assert-That ($logText -match 'Shared driver cache: 0[.,]00 GB of that is still on the disk through hard links') 'only the linked file is counted as still on the disk' }
+
+    Write-Host 'The size limit when a build stores its files'
+    $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1 }
+    $sizeData = Join-Path $root 'SizeData'; $sizeTemp = Join-Path $sizeData 'Temp'; $sizeCache = Join-Path $sizeData 'DriverCache'
+    $realMaxSize = ${function:Get-DATSharedDriverCacheMaxSizeGB}
+    # The setting is in whole GB; the test's files are a few hundred bytes, so the limit is given in bytes here
+    function Get-DATSharedDriverCacheMaxSizeGB { $script:TestMaxBytes / 1GB }
+    function New-BuildItems([string]$Model, [hashtable]$Sizes) {
+        $folder = Join-Path (Join-Path $sizeTemp $Model) 'DUPs'
+        New-Item -Path $folder -ItemType Directory -Force | Out-Null
+        foreach ($key in $Sizes.Keys) { if (-not (Test-Path -LiteralPath (Join-Path $folder "$key.EXE"))) { [System.IO.File]::WriteAllBytes((Join-Path $folder "$key.EXE"), [byte[]]::new($Sizes[$key])) } }
+        @($Sizes.Keys | Sort-Object | ForEach-Object { [pscustomobject]@{ FileName = "$_.EXE"; Name = $_; CacheKey = $_ } })
+    }
+    function Invoke-SizeBuild([string]$Model, [hashtable]$Sizes) {
+        $items = New-BuildItems $Model $Sizes
+        $folder = Join-Path (Join-Path $sizeTemp $Model) 'DUPs'
+        $script:Log.Clear()
+        $null = Restore-DATSharedDriverCacheFile -Items $items -DestinationDirectory $folder -OEM 'Dell' -ModelKey "Dell|$Model" -TempDirectory $sizeTemp
+        $null = Save-DATSharedDriverCacheFile -Items $items -SourceDirectory $folder -OEM 'Dell' -TempDirectory $sizeTemp
+    }
+    function Get-BuildCache { @(Get-CacheFiles $sizeCache | Where-Object { $_ -like '*.EXE' } | ForEach-Object { ($_ -split '/')[1] }) -join ',' }
+    $script:TestMaxBytes = 0
+    Invoke-SizeBuild 'One' @{ P1 = 400; SH = 300 }
+    Invoke-SizeBuild 'Two' @{ SH = 300; P2 = 500 }
+    Assert-That ((Get-BuildCache) -eq 'P1,P2,SH' -and -not ($script:Log -match 'size limit')) 'no limit: two models'' files are all stored (1200 bytes), and the log does not mention a limit'
+    $listOne = Get-DATSharedDriverCacheReferencePath -Root $sizeCache -OEM 'Dell' -ModelKey 'Dell|One'
+    $script:TestMaxBytes = 1000
+    Invoke-SizeBuild 'Two' @{ SH = 300; P2 = 500 }
+    Assert-That ((Get-BuildCache) -eq 'P2,SH' -and (($script:Log -join "`n") -match 'above the size limit of .* removed the 1 file\(s\) used longest ago, .* \(Dell/P1/P1\.EXE\)')) 'a limit of 1000: the next build removes the other model''s own file, which was used longest ago'
+    Assert-That ((Test-Path -LiteralPath (Join-Path (Join-Path (Join-Path $sizeTemp 'One') 'DUPs') 'P1.EXE')) -and (Test-Path -LiteralPath $listOne)) 'the file in that model''s own folder and its list are untouched'
+    if ($canLink) { Assert-That (($script:Log -join "`n") -match 'still on the disk through hard links in the models'' download folders') 'and the log says its space is still held by the hard link there' }
+    Invoke-SizeBuild 'One' @{ P1 = 400; SH = 300 }
+    Assert-That ((Get-BuildCache) -eq 'P1,SH' -and (($script:Log -join "`n") -match 'stored 1 downloaded file\(s\)') -and (($script:Log -join "`n") -match 'removed the 1 file\(s\) used longest ago, .* \(Dell/P2/P2\.EXE\)')) 'when the first model is built again its file is stored again, and now the other model''s own file is the oldest and goes: the file both use stays throughout'
+    Invoke-SizeBuild 'Three' @{ P3 = 1200; P4 = 100 }
+    Assert-That ((Get-BuildCache) -notmatch 'P3' -and (Get-BuildCache) -match 'P4' -and (($script:Log -join "`n") -match '2 \[Dell\] Shared driver cache: P3\.EXE \(0[.,]00 GB\) is larger than the size limit of the cache \(0[.,]00 GB\) -- it is not stored')) 'a file that is larger than the whole limit (1200 over 1000) is not stored, with a warning; the model''s other file is'
+    Assert-That ((Get-Item -LiteralPath (Join-Path (Join-Path (Join-Path $sizeTemp 'Three') 'DUPs') 'P3.EXE')).Length -eq 1200) 'the build keeps its own copy of the large file and goes on'
+    $script:TestMaxBytes = 600
+    Invoke-SizeBuild 'One' @{ P1 = 400; SH = 300 }
+    Assert-That ((Get-BuildCache) -eq 'P1,SH' -and (($script:Log -join "`n") -match '2 \[Cache\] Shared driver cache: .* is left, above the size limit of .* belongs to the model being built and is kept')) 'a limit below what the model being built needs (700 over 600): its files stay during the build, everything else goes, and the log warns'
+    $script:TestMaxBytes = 0
+    Invoke-SizeBuild 'Two' @{ SH = 300; P2 = 500 }
+    Assert-That ((Get-BuildCache) -eq 'P1,P2,SH') 'the limit taken away again: nothing more is removed'
+    Set-Item -Path function:Get-DATSharedDriverCacheMaxSizeGB -Value $realMaxSize
+
     Write-Host 'HP SoftPaqs: the hash in the CVA file'
     $cvaDir = Join-Path $root 'Cva'
     foreach ($n in '170001', '170002', '170003', '170004', '170005', '170006') { New-TestFile (Join-Path $cvaDir "SP$n.exe") "SoftPaq $n" }
@@ -452,68 +601,92 @@ try {
     Assert-That ($hashAt -gt $hp.IndexOf('HP SoftPaq signature check failed for $Model') -and $hashAt -lt $hp.IndexOf('Step 2c: Scan every SoftPaq with Defender') -and $hashAt -lt $hp.IndexOf('Save-DATSharedDriverCacheFile -Items $hpCacheItems')) 'HP: the CVA hash is compared after the signature check, before the Defender scan and before anything is stored or run'
     Assert-That ($hp -match '(?m)^            \$hpHashFailed = @\(Test-DATHPSoftPaqCvaHash [^\n]+\s+if \(\$hpHashFailed\.Count -gt 0\) \{\s+if \(\$hpCacheItems\) \{ Remove-DATSharedDriverCacheFile -Items @\(\$hpCacheItems \| Where-Object \{ \$hpHashFailed -contains \$_\.Name \}\)[^\n]+\s+Write-DATLogEntry [^\n]+\s+throw "HP SoftPaq hash check failed for \$Model') 'HP: the comparison is the build''s own (with the cache on or off), and with the cache on a SoftPaq that fails is removed from the cache before the model stops'
 
-    Write-Host 'The window: the setting and the retention time in Common Settings'
+    Write-Host 'The window: the setting, the days and the largest size in Common Settings'
     $uiDir = Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'Driver Automation Tool') 'UI'
     $xamlText = Get-Content -LiteralPath (Join-Path $uiDir 'MainWindow.xaml') -Raw
     $xaml = [xml]$xamlText
     $named = @{}
     foreach ($node in $xaml.SelectNodes('//*')) { $n = $node.GetAttribute('Name', 'http://schemas.microsoft.com/winfx/2006/xaml'); if ($n) { $named[$n] = 1 + [int]$named[$n] } }
-    Assert-That (@('chk_SharedDriverCache', 'cmb_SharedDriverCacheRetention', 'grid_SharedDriverCacheRetention', 'lbl_SharedDriverCacheRetentionHint' | Where-Object { $named[$_] -ne 1 }).Count -eq 0) 'the window has the toggle, the list, its row and its hint, each once'
+    Assert-That (@('chk_SharedDriverCache', 'txt_SharedDriverCacheRetentionDays', 'txt_SharedDriverCacheMaxSizeGB', 'grid_SharedDriverCacheLimits', 'lbl_SharedDriverCacheHint' | Where-Object { $named[$_] -ne 1 }).Count -eq 0) 'the window has the toggle, the two number fields, their rows and the hint, each once'
+    Assert-That (@($named.Keys | Where-Object { $_ -like 'cmb_SharedDriverCache*' -or $_ -eq 'grid_SharedDriverCacheRetention' -or $_ -eq 'lbl_SharedDriverCacheRetentionHint' }).Count -eq 0) 'the list of fixed choices is gone'
     $toggle = $xaml.SelectSingleNode("//*[@*[local-name()='Name']='chk_SharedDriverCache']")
-    $combo = $xaml.SelectSingleNode("//*[@*[local-name()='Name']='cmb_SharedDriverCacheRetention']")
-    Assert-That ($toggle.IsChecked -eq 'False' -and $combo.IsEnabled -eq 'False') 'off by default, and the list is disabled while it is off'
-    $comboItems = @($combo.ChildNodes | Where-Object { $_.LocalName -eq 'ComboBoxItem' })
-    Assert-That ((@($comboItems | ForEach-Object { $_.Tag }) -join ',') -eq '30,60,90,180,365,0') 'the list offers 30, 60, 90, 180 and 365 days and Never'
-    Assert-That (@($comboItems | Where-Object { $_.IsSelected -eq 'True' }).Count -eq 1 -and @($comboItems | Where-Object { $_.IsSelected -eq 'True' })[0].Tag -eq '90') '90 days is the default'
-    Assert-That ($xamlText.IndexOf('x:Name="chk_SharedDriverCache"') -gt $xamlText.IndexOf('x:Name="chk_CleanTempOnExit"') -and $xamlText.IndexOf('x:Name="chk_SharedDriverCache"') -lt $xamlText.IndexOf('<!-- DAT API Catalog Source -->')) 'they are in the storage card, below Clean temporary storage on exit'
-    # The block of the window's code that loads and saves the two values, run with stand-ins for the controls
+    $daysBox = $xaml.SelectSingleNode("//*[@*[local-name()='Name']='txt_SharedDriverCacheRetentionDays']")
+    $sizeBox = $xaml.SelectSingleNode("//*[@*[local-name()='Name']='txt_SharedDriverCacheMaxSizeGB']")
+    Assert-That ($toggle.IsChecked -eq 'False' -and $daysBox.IsEnabled -eq 'False' -and $sizeBox.IsEnabled -eq 'False') 'off by default, and the two fields are disabled while it is off'
+    Assert-That ($daysBox.LocalName -eq 'TextBox' -and $daysBox.Text -eq '90' -and $daysBox.MaxLength -eq '4') 'the days are a text field: 90 by default, four digits at most'
+    Assert-That ($sizeBox.LocalName -eq 'TextBox' -and $sizeBox.Text -eq '0' -and $sizeBox.MaxLength -eq '5') 'the largest size is a text field: 0 (no limit) by default, five digits at most'
+    Assert-That ($xamlText.IndexOf('x:Name="chk_SharedDriverCache"') -gt $xamlText.IndexOf('x:Name="chk_CleanTempOnExit"') -and $xamlText.IndexOf('x:Name="txt_SharedDriverCacheMaxSizeGB"') -lt $xamlText.IndexOf('<!-- DAT API Catalog Source -->') -and
+        $xamlText.IndexOf('x:Name="txt_SharedDriverCacheMaxSizeGB"') -gt $xamlText.IndexOf('x:Name="txt_SharedDriverCacheRetentionDays"')) 'they are in the storage card, below Clean temporary storage on exit, the size next to the days'
+    # The block of the window's code that loads and saves the three values, run with stand-ins for the controls
     $uiText = Get-Content -LiteralPath (Join-Path $uiDir 'MainApplication.ps1') -Raw
     $blockStart = $uiText.IndexOf("`$chk_SharedDriverCache = `$Window.FindName('chk_SharedDriverCache')")
     $blockEnd = $uiText.IndexOf("    Update-DATSharedDriverCacheState`n}", $blockStart)
     if ($blockEnd -lt 0) { $blockEnd = $uiText.IndexOf("    Update-DATSharedDriverCacheState`r`n}", $blockStart) }
-    Assert-That ($blockStart -gt 0 -and $blockEnd -gt $blockStart) 'the window''s code has the block for the two controls'
+    Assert-That ($blockStart -gt 0 -and $blockEnd -gt $blockStart) 'the window''s code has the block for the controls'
     $block = $uiText.Substring($blockStart, $uiText.IndexOf('}', $blockEnd) + 1 - $blockStart)
     $script:Saved = [System.Collections.Generic.List[string]]::new()
-    function Set-DATRegistryValue { param($Name, $Value, $Type) $script:Saved.Add("$Name=$Value ($Type)") }
+    function Set-DATRegistryValue { param($Name, $Value, $Type) $script:Saved.Add("$Name=$Value ($Type)"); $global:TestRegistry | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force }
     function Write-DATActivityLog { param($Message, $Level) $script:Log.Add("activity $Message") }
-    function New-TestControl {
-        $control = [pscustomobject]@{ IsChecked = $false; IsEnabled = $false; Opacity = 0.4; Text = 'hint'; Items = @(); SelectedItem = $null; Handler = $null }
+    function New-TestControl([string]$Text = '') {
+        $control = [pscustomobject]@{ IsChecked = $false; IsEnabled = $false; Opacity = 0.4; Text = $Text; Handler = $null; Typing = $null }
         $control | Add-Member -MemberType ScriptMethod -Name Add_Click -Value { param($h) $this.Handler = $h }
-        $control | Add-Member -MemberType ScriptMethod -Name Add_SelectionChanged -Value { param($h) $this.Handler = $h }
+        $control | Add-Member -MemberType ScriptMethod -Name Add_LostFocus -Value { param($h) $this.Handler = $h }
+        $control | Add-Member -MemberType ScriptMethod -Name Add_PreviewTextInput -Value { param($h) $this.Typing = $h }
         $control
     }
     function Open-TestWindow($Registry) {
         $global:TestRegistry = $Registry
         $script:Saved.Clear()
-        $script:Controls = @{ chk_SharedDriverCache = (New-TestControl); cmb_SharedDriverCacheRetention = (New-TestControl); grid_SharedDriverCacheRetention = (New-TestControl); lbl_SharedDriverCacheRetentionHint = (New-TestControl) }
-        $script:Controls.cmb_SharedDriverCacheRetention.Items = @($comboItems | ForEach-Object { [pscustomobject]@{ Content = $_.Content; Tag = $_.Tag } })
-        $script:Controls.cmb_SharedDriverCacheRetention.SelectedItem = @($script:Controls.cmb_SharedDriverCacheRetention.Items | Where-Object { $_.Tag -eq '90' })[0]
+        $script:Controls = @{ chk_SharedDriverCache = (New-TestControl); txt_SharedDriverCacheRetentionDays = (New-TestControl '90'); txt_SharedDriverCacheMaxSizeGB = (New-TestControl '0')
+            grid_SharedDriverCacheLimits = (New-TestControl); lbl_SharedDriverCacheHint = (New-TestControl) }
         $Window = [pscustomobject]@{ }
         $Window | Add-Member -MemberType ScriptMethod -Name FindName -Value { param($n) $script:Controls[$n] }
         . ([scriptblock]::Create($block))
     }
+    function Set-TestText($Control, [string]$Text) { $Control.Text = $Text; & $Control.Handler }
     . Open-TestWindow ([pscustomobject]@{ })
-    $c = $script:Controls
-    Assert-That ($c.chk_SharedDriverCache.IsChecked -eq $false -and $c.cmb_SharedDriverCacheRetention.IsEnabled -eq $false -and $c.grid_SharedDriverCacheRetention.Opacity -eq 0.4) 'no saved values: the toggle is off and the list is disabled and dimmed'
-    Assert-That ($c.cmb_SharedDriverCacheRetention.SelectedItem.Tag -eq '90' -and $script:Saved.Count -eq 0) 'the list shows 90 days, and opening the window saves nothing'
+    $c = $script:Controls; $days = $c.txt_SharedDriverCacheRetentionDays; $size = $c.txt_SharedDriverCacheMaxSizeGB
+    Assert-That ($c.chk_SharedDriverCache.IsChecked -eq $false -and $days.IsEnabled -eq $false -and $size.IsEnabled -eq $false -and $c.grid_SharedDriverCacheLimits.Opacity -eq 0.4) 'no saved values: the toggle is off and the two fields are disabled and dimmed'
+    Assert-That ($days.Text -eq '90' -and $size.Text -eq '0' -and $script:Saved.Count -eq 0) 'the fields show 90 days and no size limit, and opening the window saves nothing'
     $c.chk_SharedDriverCache.IsChecked = $true; & $c.chk_SharedDriverCache.Handler
-    Assert-That (($script:Saved -join ';') -eq 'SharedDriverCache=1 (DWord)' -and $c.cmb_SharedDriverCacheRetention.IsEnabled -eq $true -and $c.grid_SharedDriverCacheRetention.Opacity -eq 1.0) 'switching it on saves SharedDriverCache = 1 and enables the list'
-    $c.cmb_SharedDriverCacheRetention.SelectedItem = @($c.cmb_SharedDriverCacheRetention.Items | Where-Object { $_.Tag -eq '180' })[0]; & $c.cmb_SharedDriverCacheRetention.Handler
-    Assert-That ($script:Saved[-1] -eq 'SharedDriverCacheRetentionDays=180 (DWord)') 'choosing 180 days saves SharedDriverCacheRetentionDays = 180'
-    $c.cmb_SharedDriverCacheRetention.SelectedItem = @($c.cmb_SharedDriverCacheRetention.Items | Where-Object { $_.Tag -eq '0' })[0]; & $c.cmb_SharedDriverCacheRetention.Handler
-    Assert-That ($script:Saved[-1] -eq 'SharedDriverCacheRetentionDays=0 (DWord)') 'choosing Never saves 0'
-    $c.chk_SharedDriverCache.IsChecked = $false; & $c.chk_SharedDriverCache.Handler
-    Assert-That ($script:Saved[-1] -eq 'SharedDriverCache=0 (DWord)' -and $c.cmb_SharedDriverCacheRetention.IsEnabled -eq $false) 'switching it off saves 0 and disables the list'
-    . Open-TestWindow ([pscustomobject]@{ SharedDriverCache = 1; SharedDriverCacheRetentionDays = 30 })
-    $c = $script:Controls
-    Assert-That ($c.chk_SharedDriverCache.IsChecked -eq $true -and $c.cmb_SharedDriverCacheRetention.IsEnabled -eq $true -and $c.cmb_SharedDriverCacheRetention.SelectedItem.Tag -eq '30' -and $script:Saved.Count -eq 0) 'saved values on and 30 days: the window shows them'
-    foreach ($days in '30', '60', '90', '180', '365', '0') {
-        $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1; SharedDriverCacheRetentionDays = [int]$days }
-        Assert-That ((Get-DATSharedDriverCacheRetentionDays) -eq [int]$days) "the build reads the list's value $days as $days days"
+    Assert-That (($script:Saved -join ';') -eq 'SharedDriverCache=1 (DWord)' -and $days.IsEnabled -eq $true -and $size.IsEnabled -eq $true -and $c.grid_SharedDriverCacheLimits.Opacity -eq 1.0) 'switching it on saves SharedDriverCache = 1 and enables the fields'
+    & $days.Handler; & $size.Handler
+    Assert-That ($script:Saved.Count -eq 1) 'leaving a field without changing it saves nothing'
+    Set-TestText $days '45'
+    Assert-That ($script:Saved[-1] -eq 'SharedDriverCacheRetentionDays=45 (DWord)' -and $c.lbl_SharedDriverCacheHint.Text -eq '') 'any number of days can be typed: 45 saves SharedDriverCacheRetentionDays = 45'
+    foreach ($typed in '1', '400', '9999', '0') {
+        Set-TestText $days $typed
+        Assert-That ($script:Saved[-1] -eq "SharedDriverCacheRetentionDays=$typed (DWord)") "$typed days is saved$(if ($typed -eq '0') { ' (never)' })"
     }
-    . Open-TestWindow ([pscustomobject]@{ SharedDriverCache = 1; SharedDriverCacheRetentionDays = 45 })
+    Set-TestText $days ' 0030 '
+    Assert-That ($script:Saved[-1] -eq 'SharedDriverCacheRetentionDays=30 (DWord)' -and $days.Text -eq '30') 'spaces and leading zeros are tidied: 0030 is saved and shown as 30'
+    $before = $script:Saved.Count
+    foreach ($typed in '', 'soon', '-5', '4.5', '10000', '12 days', '99999999999') {
+        Set-TestText $days $typed
+        Assert-That ($script:Saved.Count -eq $before -and $days.Text -eq '30' -and $c.lbl_SharedDriverCacheHint.Text -match "^The number of days must be a whole number from 0 to 9999\. '.*' was not saved; the value is still 30\.$") "'$typed' is not saved: the field goes back to 30 and the hint says why"
+    }
+    Set-TestText $days '60'
+    Assert-That ($c.lbl_SharedDriverCacheHint.Text -eq '' -and $script:Saved[-1] -eq 'SharedDriverCacheRetentionDays=60 (DWord)') 'a valid number clears the hint'
+    Set-TestText $size '20'
+    Assert-That ($script:Saved[-1] -eq 'SharedDriverCacheMaxSizeGB=20 (DWord)' -and (($script:Log -join "`n") -match 'activity Shared driver cache: the size limit is 20 GB')) 'typing 20 saves SharedDriverCacheMaxSizeGB = 20'
+    $before = $script:Saved.Count
+    foreach ($typed in 'big', '1.5', '100000', '-1') {
+        Set-TestText $size $typed
+        Assert-That ($script:Saved.Count -eq $before -and $size.Text -eq '20' -and $c.lbl_SharedDriverCacheHint.Text -match '^The largest size in GB must be a whole number from 0 to 99999\.') "size '$typed' is not saved: the field goes back to 20 and the hint says why"
+    }
+    Set-TestText $size '0'
+    Assert-That ($script:Saved[-1] -eq 'SharedDriverCacheMaxSizeGB=0 (DWord)' -and (($script:Log -join "`n") -match 'activity Shared driver cache: no size limit')) '0 takes the size limit away'
+    $typing = { param($control, $text) $e = [pscustomobject]@{ Text = $text; Handled = $false }; & $control.Typing $null $e; $e.Handled }
+    Assert-That ((& $typing $days 'a') -and (& $typing $size '-') -and (& $typing $size '.') -and -not (& $typing $days '7') -and -not (& $typing $size '0')) 'only digits can be typed in the two fields'
+    $c.chk_SharedDriverCache.IsChecked = $false; & $c.chk_SharedDriverCache.Handler
+    Assert-That ($script:Saved[-1] -eq 'SharedDriverCache=0 (DWord)' -and $days.IsEnabled -eq $false -and $size.IsEnabled -eq $false) 'switching it off saves 0 and disables the fields'
+    . Open-TestWindow ([pscustomobject]@{ SharedDriverCache = 1; SharedDriverCacheRetentionDays = 45; SharedDriverCacheMaxSizeGB = 250 })
     $c = $script:Controls
-    Assert-That ($null -eq $c.cmb_SharedDriverCacheRetention.SelectedItem -and $c.lbl_SharedDriverCacheRetentionHint.Text -match 'Set to 45 days in the registry' -and $script:Saved.Count -eq 0) 'a value the list does not have is left as it is, and the hint says so'
+    Assert-That ($c.chk_SharedDriverCache.IsChecked -eq $true -and $c.txt_SharedDriverCacheRetentionDays.IsEnabled -eq $true -and $c.txt_SharedDriverCacheRetentionDays.Text -eq '45' -and $c.txt_SharedDriverCacheMaxSizeGB.Text -eq '250' -and $script:Saved.Count -eq 0) 'saved values are shown when the window opens (on, 45 days, 250 GB), and nothing is saved again'
+    Assert-That ((Get-DATSharedDriverCacheRetentionDays) -eq 45 -and (Get-DATSharedDriverCacheMaxSizeGB) -eq 250) 'the build reads the same two values'
+    . Open-TestWindow ([pscustomobject]@{ SharedDriverCache = 1; SharedDriverCacheRetentionDays = 'soon'; SharedDriverCacheMaxSizeGB = -4 })
+    $c = $script:Controls
+    Assert-That ($c.txt_SharedDriverCacheRetentionDays.Text -eq '90' -and $c.txt_SharedDriverCacheMaxSizeGB.Text -eq '0' -and (Get-DATSharedDriverCacheRetentionDays) -eq 90 -and (Get-DATSharedDriverCacheMaxSizeGB) -eq 0 -and $script:Saved.Count -eq 0) 'values in the registry that are not numbers from 0: the window shows the defaults the build uses, and does not overwrite them'
     $global:TestRegistry = [pscustomobject]@{ SharedDriverCache = 1 }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
