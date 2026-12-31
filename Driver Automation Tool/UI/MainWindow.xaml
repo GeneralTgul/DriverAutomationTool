@@ -1358,6 +1358,13 @@
                                     <Ellipse x:Name="dot_DriverPackExplorer" Width="7" Height="7" Fill="{DynamicResource AccentColor}" Margin="8,0,0,0" VerticalAlignment="Center" Visibility="Collapsed"/>
                                 </StackPanel>
                             </Button>
+                            <Button x:Name="nav_DriverOverrides"
+                                    Style="{StaticResource NavButton}">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="&#xE9D5;" Style="{StaticResource NavIcon}"/>
+                                    <TextBlock Text="Driver Overrides" Style="{StaticResource NavLabel}"/>
+                                </StackPanel>
+                            </Button>
 
                             <TextBlock Text="CONFIGURATION" FontSize="10" FontWeight="Bold" Margin="16,16,0,6"
                                        Foreground="{DynamicResource InputPlaceholder}" Visibility="{DynamicResource NavLabelVisibility}"/>
@@ -9777,6 +9784,219 @@
                                     </DockPanel>
                                 </Grid>
                             </Border>
+                        </Grid>
+
+                        <!-- View: Driver Overrides. The custom driver entries and exclude rules of Settings\DriverOverrides.json,
+                             which every build reads. The lists and the checks come from the module (Get-DATDriverOverrideList,
+                             Set-DATDriverOverrideEntry, Remove-DATDriverOverrideEntry). -->
+                        <Grid x:Name="view_DriverOverrides" Visibility="Collapsed">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                            </Grid.RowDefinitions>
+
+                            <TextBlock Grid.Row="0" Style="{StaticResource SectionHeader}">
+                                <Run Text="&#xE9D5;" FontFamily="Segoe MDL2 Assets" FontSize="20"/><Run Text="  Driver Overrides"/>
+                            </TextBlock>
+
+                            <ScrollViewer x:Name="scroll_DriverOverrides" Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                <StackPanel>
+
+                                    <!-- What the lists are, the file they are saved in, and a file the build would refuse -->
+                                    <Border Style="{StaticResource CardPanel}" Margin="0,0,0,12">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource InputPlaceholder}" LineHeight="20"
+                                                           Text="Custom drivers are added to the driver package of the listed models on every build, and exclude rules keep a driver out of it. Both apply to builds started here and to scheduled builds. A change takes effect at the next build of a model."/>
+                                                <TextBlock x:Name="txt_OverridesFile" TextWrapping="Wrap" FontSize="12" Margin="0,6,0,0"
+                                                           Foreground="{DynamicResource InputPlaceholder}"/>
+                                                <TextBlock x:Name="txt_OverridesProblem" TextWrapping="Wrap" FontSize="12" Margin="0,8,0,0"
+                                                           Foreground="{DynamicResource StatusError}" Visibility="Collapsed"/>
+                                            </StackPanel>
+                                            <Button x:Name="btn_OverridesRefresh" Grid.Column="1" Style="{StaticResource SecondaryButton}"
+                                                    Height="34" Margin="12,0,0,0" VerticalAlignment="Top">
+                                                <TextBlock><Run Text="&#xE72C;" FontFamily="Segoe MDL2 Assets"/><Run Text="  Refresh"/></TextBlock>
+                                            </Button>
+                                        </Grid>
+                                    </Border>
+
+                                    <StackPanel x:Name="panel_OverridesLists">
+
+                                        <!-- Custom drivers -->
+                                        <Border Style="{StaticResource CardPanel}" Margin="0,0,0,12">
+                                            <StackPanel>
+                                                <TextBlock FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource WindowForeground}" Margin="0,0,0,8">
+                                                    <Run Text="&#xE710;" FontFamily="Segoe MDL2 Assets" FontSize="13"/><Run Text="  Custom Drivers"/>
+                                                </TextBlock>
+                                                <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,10"
+                                                           Text="A folder of extracted drivers (INF files) that is added for the listed models. With Replace Sources, the OEM's driver for the same hardware IDs is taken out."/>
+                                                <DataGrid x:Name="grid_OverridesCustom" Style="{StaticResource ModernDataGrid}"
+                                                          IsReadOnly="True" SelectionMode="Single" MinHeight="110" MaxHeight="300">
+                                                    <DataGrid.Columns>
+                                                        <DataGridTextColumn Header="Name" Width="*" MinWidth="120" Binding="{Binding Name}"/>
+                                                        <DataGridTextColumn Header="OEM" Width="90" Binding="{Binding OEMText}"/>
+                                                        <DataGridTextColumn Header="Models" Width="2*" MinWidth="140" Binding="{Binding ModelsText}"/>
+                                                        <DataGridTextColumn Header="Folder" Width="2*" MinWidth="140" Binding="{Binding FolderPath}"/>
+                                                        <DataGridTextColumn Header="In Folder" Width="110" Binding="{Binding FolderStatus}"/>
+                                                        <DataGridTextColumn Header="Replace Sources" Width="115" Binding="{Binding ReplaceSourcesText}"/>
+                                                        <DataGridTextColumn Header="Notify On Newer" Width="115" Binding="{Binding NotifyOnNewerText}"/>
+                                                        <DataGridTextColumn Header="Reason" Width="*" MinWidth="100" Binding="{Binding Reason}"/>
+                                                    </DataGrid.Columns>
+                                                </DataGrid>
+                                                <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                                    <Button x:Name="btn_OverridesCustomAdd" Style="{StaticResource RoundedButton}" Height="34" Margin="0,0,8,0">
+                                                        <TextBlock><Run Text="&#xE710;" FontFamily="Segoe MDL2 Assets"/><Run Text="  Add"/></TextBlock>
+                                                    </Button>
+                                                    <Button x:Name="btn_OverridesCustomEdit" Style="{StaticResource SecondaryButton}" Height="34" Margin="0,0,8,0" IsEnabled="False">
+                                                        <TextBlock><Run Text="&#xE70F;" FontFamily="Segoe MDL2 Assets"/><Run Text="  Edit"/></TextBlock>
+                                                    </Button>
+                                                    <Button x:Name="btn_OverridesCustomRemove" Style="{StaticResource DangerButton}" Height="34" IsEnabled="False">
+                                                        <TextBlock><Run Text="&#xE74D;" FontFamily="Segoe MDL2 Assets"/><Run Text="  Remove"/></TextBlock>
+                                                    </Button>
+                                                </StackPanel>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <!-- Exclude rules -->
+                                        <Border Style="{StaticResource CardPanel}" Margin="0,0,0,12">
+                                            <StackPanel>
+                                                <TextBlock FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource WindowForeground}" Margin="0,0,0,8">
+                                                    <Run Text="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="13"/><Run Text="  Exclude Rules"/>
+                                                </TextBlock>
+                                                <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,10"
+                                                           Text="A rule keeps every version of a driver out of the packages of the listed models until the rule is removed. It matches an INF file on its class, provider, hardware ID or name, never on a version."/>
+                                                <DataGrid x:Name="grid_OverridesExclude" Style="{StaticResource ModernDataGrid}"
+                                                          IsReadOnly="True" SelectionMode="Single" MinHeight="110" MaxHeight="300">
+                                                    <DataGrid.Columns>
+                                                        <DataGridTextColumn Header="Name" Width="*" MinWidth="120" Binding="{Binding Name}"/>
+                                                        <DataGridTextColumn Header="OEM" Width="90" Binding="{Binding OEMText}"/>
+                                                        <DataGridTextColumn Header="Models" Width="2*" MinWidth="140" Binding="{Binding ModelsText}"/>
+                                                        <DataGridTextColumn Header="Matches" Width="2*" MinWidth="140" Binding="{Binding MatchText}"/>
+                                                        <DataGridTextColumn Header="Reason" Width="100" Binding="{Binding Reason}"/>
+                                                        <DataGridTextColumn Header="Broken Version" Width="115" Binding="{Binding BrokenVersion}"/>
+                                                        <DataGridTextColumn Header="Note" Width="*" MinWidth="100" Binding="{Binding Note}"/>
+                                                    </DataGrid.Columns>
+                                                </DataGrid>
+                                                <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                                    <Button x:Name="btn_OverridesExcludeAdd" Style="{StaticResource RoundedButton}" Height="34" Margin="0,0,8,0">
+                                                        <TextBlock><Run Text="&#xE710;" FontFamily="Segoe MDL2 Assets"/><Run Text="  Add"/></TextBlock>
+                                                    </Button>
+                                                    <Button x:Name="btn_OverridesExcludeEdit" Style="{StaticResource SecondaryButton}" Height="34" Margin="0,0,8,0" IsEnabled="False">
+                                                        <TextBlock><Run Text="&#xE70F;" FontFamily="Segoe MDL2 Assets"/><Run Text="  Edit"/></TextBlock>
+                                                    </Button>
+                                                    <Button x:Name="btn_OverridesExcludeRemove" Style="{StaticResource DangerButton}" Height="34" IsEnabled="False">
+                                                        <TextBlock><Run Text="&#xE74D;" FontFamily="Segoe MDL2 Assets"/><Run Text="  Remove"/></TextBlock>
+                                                    </Button>
+                                                </StackPanel>
+                                            </StackPanel>
+                                        </Border>
+                                    </StackPanel>
+
+                                    <!-- One entry, being added or changed. Shown in place of the lists. -->
+                                    <Border x:Name="panel_OverridesEditor" Style="{StaticResource CardPanel}" Margin="0,0,0,12" Visibility="Collapsed">
+                                        <StackPanel>
+                                            <TextBlock x:Name="txt_OverridesEditorTitle" FontSize="13" FontWeight="SemiBold"
+                                                       Foreground="{DynamicResource WindowForeground}" Margin="0,0,0,12"/>
+
+                                            <TextBlock Text="Name" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,4"/>
+                                            <TextBox x:Name="txt_OverridesName" Style="{StaticResource RoundedTextBox}" Height="34" Margin="0,0,0,10"/>
+
+                                            <TextBlock Text="OEM (one on each line, or * for all)" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,4"/>
+                                            <TextBox x:Name="txt_OverridesOEM" Style="{StaticResource RoundedTextBox}" MinHeight="34" MaxHeight="90" Margin="0,0,0,10"
+                                                     TextWrapping="Wrap" AcceptsReturn="True" VerticalContentAlignment="Top" Padding="8,6" VerticalScrollBarVisibility="Auto"/>
+
+                                            <TextBlock Text="Models (one on each line as Model Selection shows them, or * for all)" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,4"/>
+                                            <TextBox x:Name="txt_OverridesModels" Style="{StaticResource RoundedTextBox}" MinHeight="60" MaxHeight="150" Margin="0,0,0,10"
+                                                     TextWrapping="Wrap" AcceptsReturn="True" VerticalContentAlignment="Top" Padding="8,6" VerticalScrollBarVisibility="Auto"/>
+
+                                            <!-- The fields of a custom driver entry -->
+                                            <StackPanel x:Name="panel_OverridesCustomFields">
+                                                <TextBlock Text="Folder (empty for Settings\CustomDrivers\&lt;Name&gt;)" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,4"/>
+                                                <Grid Margin="0,0,0,10">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="8"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBox x:Name="txt_OverridesFolder" Grid.Column="0" Style="{StaticResource RoundedTextBox}" Height="34"/>
+                                                    <Button x:Name="btn_OverridesBrowse" Grid.Column="2" Style="{StaticResource SecondaryButton}" Height="34">
+                                                        <TextBlock><Run Text="&#xED25;" FontFamily="Segoe MDL2 Assets"/><Run Text="  Browse"/></TextBlock>
+                                                    </Button>
+                                                </Grid>
+                                                <CheckBox x:Name="chk_OverridesReplaceSources" Margin="0,0,0,8"
+                                                          Content="Replace Sources: take out the OEM's driver for the same hardware IDs"/>
+                                                <CheckBox x:Name="chk_OverridesNotifyOnNewer" Margin="0,0,0,10"
+                                                          Content="Notify On Newer: this folder stands in for a driver that is broken"/>
+                                                <TextBlock Text="Reason (optional)" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,4"/>
+                                                <TextBox x:Name="txt_OverridesCustomReason" Style="{StaticResource RoundedTextBox}" Height="34" Margin="0,0,0,10"/>
+                                            </StackPanel>
+
+                                            <!-- The fields of an exclude rule -->
+                                            <StackPanel x:Name="panel_OverridesExcludeFields">
+                                                <TextBlock TextWrapping="Wrap" FontSize="12" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,10"
+                                                           Text="Fill in at least one of the four below. All that are filled in must match the same INF file. * and ? are wildcards."/>
+                                                <Grid Margin="0,0,0,10">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="12"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <Grid.RowDefinitions>
+                                                        <RowDefinition Height="Auto"/>
+                                                        <RowDefinition Height="Auto"/>
+                                                        <RowDefinition Height="Auto"/>
+                                                        <RowDefinition Height="Auto"/>
+                                                    </Grid.RowDefinitions>
+                                                    <TextBlock Grid.Row="0" Grid.Column="0" Text="Class (such as Display)" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,4"/>
+                                                    <TextBox x:Name="txt_OverridesClass" Grid.Row="1" Grid.Column="0" Style="{StaticResource RoundedTextBox}" Height="34" Margin="0,0,0,10"/>
+                                                    <TextBlock Grid.Row="0" Grid.Column="2" Text="Provider (such as NVIDIA*)" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,4"/>
+                                                    <TextBox x:Name="txt_OverridesProvider" Grid.Row="1" Grid.Column="2" Style="{StaticResource RoundedTextBox}" Height="34" Margin="0,0,0,10"/>
+                                                    <TextBlock Grid.Row="2" Grid.Column="0" Text="Hardware ID starts with (such as PCI\VEN_10DE)" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,4"/>
+                                                    <TextBox x:Name="txt_OverridesHardwareId" Grid.Row="3" Grid.Column="0" Style="{StaticResource RoundedTextBox}" Height="34"/>
+                                                    <TextBlock Grid.Row="2" Grid.Column="2" Text="Name Pattern (INF file name or path in the pack)" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,4"/>
+                                                    <TextBox x:Name="txt_OverridesNamePattern" Grid.Row="3" Grid.Column="2" Style="{StaticResource RoundedTextBox}" Height="34"/>
+                                                </Grid>
+                                                <Grid Margin="0,0,0,10">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="12"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <Grid.RowDefinitions>
+                                                        <RowDefinition Height="Auto"/>
+                                                        <RowDefinition Height="Auto"/>
+                                                    </Grid.RowDefinitions>
+                                                    <TextBlock Grid.Row="0" Grid.Column="0" Text="Reason" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,4"/>
+                                                    <ComboBox x:Name="cmb_OverridesReason" Grid.Row="1" Grid.Column="0" Height="34">
+                                                        <ComboBoxItem Content="NoHardware" IsSelected="True" ToolTip="The hardware is not in these models. No notice when a newer version comes."/>
+                                                        <ComboBoxItem Content="Broken" ToolTip="The driver is broken. With a Broken Version, a build warns when the sources have a newer one."/>
+                                                    </ComboBox>
+                                                    <TextBlock Grid.Row="0" Grid.Column="2" Text="Broken Version (optional, with Broken; such as 32.0.15.9999)" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,4"/>
+                                                    <TextBox x:Name="txt_OverridesBrokenVersion" Grid.Row="1" Grid.Column="2" Style="{StaticResource RoundedTextBox}" Height="34"/>
+                                                </Grid>
+                                                <TextBlock Text="Note (optional)" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource InputPlaceholder}" Margin="0,0,0,4"/>
+                                                <TextBox x:Name="txt_OverridesNote" Style="{StaticResource RoundedTextBox}" Height="34" Margin="0,0,0,10"/>
+                                            </StackPanel>
+
+                                            <TextBlock x:Name="txt_OverridesEditorError" TextWrapping="Wrap" FontSize="12" Margin="0,0,0,10"
+                                                       Foreground="{DynamicResource StatusError}" Visibility="Collapsed"/>
+                                            <StackPanel Orientation="Horizontal">
+                                                <Button x:Name="btn_OverridesSave" Style="{StaticResource RoundedButton}" Height="34" Margin="0,0,8,0">
+                                                    <TextBlock><Run Text="&#xE74E;" FontFamily="Segoe MDL2 Assets"/><Run Text="  Save"/></TextBlock>
+                                                </Button>
+                                                <Button x:Name="btn_OverridesCancel" Style="{StaticResource SecondaryButton}" Height="34">
+                                                    <TextBlock><Run Text="&#xE711;" FontFamily="Segoe MDL2 Assets"/><Run Text="  Cancel"/></TextBlock>
+                                                </Button>
+                                            </StackPanel>
+                                        </StackPanel>
+                                    </Border>
+
+                                </StackPanel>
+                            </ScrollViewer>
                         </Grid>
 
                         <!-- View: Modern Driver/BIOS Management -->

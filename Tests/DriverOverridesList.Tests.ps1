@@ -17,6 +17,13 @@ foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Lan
     if ($wanted -contains $f.Name) { . ([scriptblock]::Create($f.Extent.Text)) }
 }
 
+# The two functions of the view that need no window: a grid row, and a list typed in a text box
+$ui = Join-Path (Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'Driver Automation Tool') 'UI') 'MainApplication.ps1'
+$uiAst = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $ui), [ref]$null, [ref]$null)
+foreach ($f in $uiAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
+    if (@('ConvertTo-DATDriverOverridesRow', 'ConvertFrom-DATDriverOverridesListText') -contains $f.Name) { . ([scriptblock]::Create($f.Extent.Text)) }
+}
+
 $script:failed = 0
 function Assert-That([bool]$Condition, [string]$What) {
     if ($Condition) { Write-Host "  ok    $What" } else { Write-Host "  FAIL  $What" -ForegroundColor Red; $script:failed++ }
@@ -74,6 +81,20 @@ Set-Content -LiteralPath (Join-Path (Join-Path $driverFolder 'sub') 'b.inf') -Va
 Assert-That ((Get-DATDriverOverrideList -Path $file).CustomDrivers[0].FolderStatus -eq '2 .inf file(s)') 'INF files are counted, in subfolders too'
 $otherSettings = Join-Path $root 'Elsewhere'
 Assert-That ((Get-DATDriverOverrideList -Path $file -SettingsDirectory $otherSettings).CustomDrivers[0].FolderPath -eq (Join-Path (Join-Path $otherSettings 'CustomDrivers') 'NVIDIA-573.24')) 'the settings directory can be given'
+
+
+Write-Host 'The rows and the lists of the view'
+$row = ConvertTo-DATDriverOverridesRow -Entry $list.CustomDrivers[0] -List CustomDrivers
+Assert-That ($row.Name -eq 'NVIDIA-573.24' -and $row.OEMText -eq 'Dell' -and $row.ModelsText -eq 'Latitude 5550; Precision 3591' -and $row.ReplaceSourcesText -eq 'Yes' -and $row.NotifyOnNewerText -eq 'Yes') 'a custom driver row has its lists and choices as text'
+Assert-That ($row.FolderPath -eq $driverFolder -and $row.Folder -eq 'NVIDIA-573.24' -and @($row.Models).Count -eq 2 -and $row.ReplaceSources -eq $true) 'and the fields of the entry as they are, for the editor'
+$rows = @($list.ExcludeDrivers | ForEach-Object { ConvertTo-DATDriverOverridesRow -Entry $_ -List ExcludeDrivers })
+Assert-That ($rows[0].MatchText -eq 'Class: Display; Provider: NVIDIA*' -and $rows[1].MatchText -eq 'Hardware ID: USB\VID_0A5C' -and $rows[1].OEMText -eq '*' -and $rows[1].BrokenVersion -eq '6.1.26.47') 'an exclude rule row says what it matches on'
+$typed = ConvertFrom-DATDriverOverridesListText -Text " Latitude 5440 `r`n`r`nLatitude 5550; Precision 3591 ;`nSurface Laptop 5, 13.5 inch"
+Assert-That ($typed.Count -eq 4 -and $typed[0] -eq 'Latitude 5440' -and $typed[2] -eq 'Precision 3591' -and $typed[3] -eq 'Surface Laptop 5, 13.5 inch') 'a typed list is one value on each line or between semicolons, and a comma stays in a name'
+Assert-That (@(ConvertFrom-DATDriverOverridesListText -Text '').Count -eq 0 -and @(ConvertFrom-DATDriverOverridesListText -Text " `r`n ; ").Count -eq 0 -and @(ConvertFrom-DATDriverOverridesListText -Text '*').Count -eq 1) 'nothing typed is an empty list'
+Set-DATDriverOverrideEntry -Path $file -List ExcludeDrivers -OriginalName $rows[0].Name -Entry @{ Name = $rows[0].Name; OEM = (ConvertFrom-DATDriverOverridesListText -Text (@($rows[0].OEM) -join "`r`n")); Models = (ConvertFrom-DATDriverOverridesListText -Text (@($rows[0].Models) -join "`r`n")); Class = $rows[0].Class; Provider = $rows[0].Provider; HardwareId = $rows[0].HardwareId; NamePattern = $rows[0].NamePattern; Reason = $rows[0].Reason; BrokenVersion = $rows[0].BrokenVersion; Note = $rows[0].Note }
+$again = @(Get-DATDriverExcludeRule -Path $file)
+Assert-That (($again | ConvertTo-Json -Depth 4) -eq ($rules | ConvertTo-Json -Depth 4)) 'a row opened in the editor and saved unchanged leaves the rules as they were'
 
 Write-Host 'Changing an entry'
 Set-DATDriverOverrideEntry -Path $file -List CustomDrivers -OriginalName 'nvidia-573.24' -Entry @{ Name = 'NVIDIA-573.24'; OEM = @('Dell', 'HP'); Models = '*'; Folder = $driverFolder; ReplaceSources = $false; NotifyOnNewer = $true; Reason = '' }

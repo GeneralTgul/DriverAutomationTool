@@ -8714,7 +8714,7 @@ function Close-DATBuildProgressModal {
 
 #region Navigation
 
-$allViews = @('view_ModelSelection', 'view_BuildWizard', 'view_Packages', 'view_ConfigMgr', 'view_Distribution', 'view_XmlLogic', 'view_IntuneSettings', 'view_IntuneOptions', 'view_ToastNotifications', 'view_IntunePackageMgmt', 'view_BIOSSecurity', 'view_MaintenanceWindow', 'view_CommonSettings', 'view_CustomDriverPack', 'view_DriverPackExplorer', 'view_Log', 'view_ModernMgmt', 'view_About')
+$allViews = @('view_ModelSelection', 'view_BuildWizard', 'view_Packages', 'view_ConfigMgr', 'view_Distribution', 'view_XmlLogic', 'view_IntuneSettings', 'view_IntuneOptions', 'view_ToastNotifications', 'view_IntunePackageMgmt', 'view_BIOSSecurity', 'view_MaintenanceWindow', 'view_CommonSettings', 'view_CustomDriverPack', 'view_DriverPackExplorer', 'view_DriverOverrides', 'view_Log', 'view_ModernMgmt', 'view_About')
 $navMap = @{
     'nav_ModelSelection'       = 'view_ModelSelection'
     'nav_BuildWizard'          = 'view_BuildWizard'
@@ -8733,12 +8733,13 @@ $navMap = @{
     'nav_CommonSettings'       = 'view_CommonSettings'
     'nav_CustomDriverPack'     = 'view_CustomDriverPack'
     'nav_DriverPackExplorer'   = 'view_DriverPackExplorer'
+    'nav_DriverOverrides'      = 'view_DriverOverrides'
     'nav_Log'                  = 'view_Log'
     'nav_ModernMgmt'           = 'view_ModernMgmt'
     'nav_About'                = 'view_About'
 }
 
-$allNavButtons = @('nav_ModelSelection', 'nav_BuildWizard', 'nav_ConfigMgr', 'nav_IntuneSettings', 'nav_ToastNotifications', 'nav_CommonSettings', 'nav_CustomDriverPack', 'nav_DriverPackExplorer', 'nav_Log', 'nav_ModernMgmt', 'nav_About')
+$allNavButtons = @('nav_ModelSelection', 'nav_BuildWizard', 'nav_ConfigMgr', 'nav_IntuneSettings', 'nav_ToastNotifications', 'nav_CommonSettings', 'nav_CustomDriverPack', 'nav_DriverPackExplorer', 'nav_DriverOverrides', 'nav_Log', 'nav_ModernMgmt', 'nav_About')
 $subNavButtons = @('nav_Packages', 'nav_Distribution', 'nav_ConfigMgrEnvironment', 'nav_LogicPackage', 'nav_IntuneAuth', 'nav_IntuneOptions', 'nav_IntunePackageMgmt', 'nav_BIOSSecurity', 'nav_MaintenanceWindow')
 $configMgrSubPanel = $Window.FindName('panel_ConfigMgrSub')
 $intuneSubPanel = $Window.FindName('panel_IntuneSub')
@@ -33866,6 +33867,238 @@ Update-DATDriverPackExplorerSourceLayout
 Clear-DATDriverPackExplorerResult
 
 #endregion Driver Pack Explorer
+
+#region Driver Overrides
+# The custom driver entries and exclude rules of Settings\DriverOverrides.json, which every build
+# reads. The view shows and collects; the lists, the checks and the writing are the module's
+# (Get-DATDriverOverrideList, Set-DATDriverOverrideEntry, Remove-DATDriverOverrideEntry), so an
+# entry is valid here exactly when a build accepts it.
+
+$txt_OverridesFile = $Window.FindName('txt_OverridesFile')
+$txt_OverridesProblem = $Window.FindName('txt_OverridesProblem')
+$btn_OverridesRefresh = $Window.FindName('btn_OverridesRefresh')
+$panel_OverridesLists = $Window.FindName('panel_OverridesLists')
+$grid_OverridesCustom = $Window.FindName('grid_OverridesCustom')
+$btn_OverridesCustomAdd = $Window.FindName('btn_OverridesCustomAdd')
+$btn_OverridesCustomEdit = $Window.FindName('btn_OverridesCustomEdit')
+$btn_OverridesCustomRemove = $Window.FindName('btn_OverridesCustomRemove')
+$grid_OverridesExclude = $Window.FindName('grid_OverridesExclude')
+$btn_OverridesExcludeAdd = $Window.FindName('btn_OverridesExcludeAdd')
+$btn_OverridesExcludeEdit = $Window.FindName('btn_OverridesExcludeEdit')
+$btn_OverridesExcludeRemove = $Window.FindName('btn_OverridesExcludeRemove')
+$panel_OverridesEditor = $Window.FindName('panel_OverridesEditor')
+$txt_OverridesEditorTitle = $Window.FindName('txt_OverridesEditorTitle')
+$txt_OverridesName = $Window.FindName('txt_OverridesName')
+$txt_OverridesOEM = $Window.FindName('txt_OverridesOEM')
+$txt_OverridesModels = $Window.FindName('txt_OverridesModels')
+$panel_OverridesCustomFields = $Window.FindName('panel_OverridesCustomFields')
+$txt_OverridesFolder = $Window.FindName('txt_OverridesFolder')
+$btn_OverridesBrowse = $Window.FindName('btn_OverridesBrowse')
+$chk_OverridesReplaceSources = $Window.FindName('chk_OverridesReplaceSources')
+$chk_OverridesNotifyOnNewer = $Window.FindName('chk_OverridesNotifyOnNewer')
+$txt_OverridesCustomReason = $Window.FindName('txt_OverridesCustomReason')
+$panel_OverridesExcludeFields = $Window.FindName('panel_OverridesExcludeFields')
+$txt_OverridesClass = $Window.FindName('txt_OverridesClass')
+$txt_OverridesProvider = $Window.FindName('txt_OverridesProvider')
+$txt_OverridesHardwareId = $Window.FindName('txt_OverridesHardwareId')
+$txt_OverridesNamePattern = $Window.FindName('txt_OverridesNamePattern')
+$cmb_OverridesReason = $Window.FindName('cmb_OverridesReason')
+$txt_OverridesBrokenVersion = $Window.FindName('txt_OverridesBrokenVersion')
+$txt_OverridesNote = $Window.FindName('txt_OverridesNote')
+$txt_OverridesEditorError = $Window.FindName('txt_OverridesEditorError')
+$btn_OverridesSave = $Window.FindName('btn_OverridesSave')
+$btn_OverridesCancel = $Window.FindName('btn_OverridesCancel')
+
+# The entry in the editor: its list, and the name it had when it was opened ('' for a new one)
+$script:OverridesEdit = @{ List = ''; OriginalName = '' }
+# False while the file is one a build would refuse: nothing is added, changed or removed then
+$script:OverridesEditable = $true
+
+function ConvertTo-DATDriverOverridesRow {
+    # A grid row for a custom driver entry or an exclude rule: the entry's own fields, and its
+    # lists and choices as text
+    param (
+        [Parameter(Mandatory)][object]$Entry,
+        [Parameter(Mandatory)][ValidateSet('CustomDrivers', 'ExcludeDrivers')][string]$List
+    )
+    $row = [ordered]@{}
+    foreach ($property in $Entry.PSObject.Properties) { $row[$property.Name] = $property.Value }
+    $row['OEMText'] = @($Entry.OEM) -join '; '
+    $row['ModelsText'] = @($Entry.Models) -join '; '
+    if ($List -eq 'CustomDrivers') {
+        $row['ReplaceSourcesText'] = if ($Entry.ReplaceSources) { 'Yes' } else { 'No' }
+        $row['NotifyOnNewerText'] = if ($Entry.NotifyOnNewer) { 'Yes' } else { 'No' }
+    } else {
+        $labels = [ordered]@{ Class = 'Class'; Provider = 'Provider'; HardwareId = 'Hardware ID'; NamePattern = 'Name' }
+        $row['MatchText'] = @(foreach ($field in $labels.Keys) { if ("$($Entry.$field)") { "$($labels[$field]): $($Entry.$field)" } }) -join '; '
+    }
+    return [pscustomobject]$row
+}
+
+function ConvertFrom-DATDriverOverridesListText {
+    # The values of a list typed one on each line. A semicolon separates too; a comma does not,
+    # so a name with a comma in it stays one name.
+    param ([AllowEmptyString()][string]$Text)
+    return @("$Text" -split '[\r\n;]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+function Update-DATDriverOverridesControl {
+    # Add needs a file a build accepts; Edit and Remove a selected row as well
+    $btn_OverridesCustomAdd.IsEnabled = $script:OverridesEditable
+    $btn_OverridesExcludeAdd.IsEnabled = $script:OverridesEditable
+    $customSelected = $script:OverridesEditable -and $null -ne $grid_OverridesCustom.SelectedItem
+    $btn_OverridesCustomEdit.IsEnabled = $customSelected
+    $btn_OverridesCustomRemove.IsEnabled = $customSelected
+    $excludeSelected = $script:OverridesEditable -and $null -ne $grid_OverridesExclude.SelectedItem
+    $btn_OverridesExcludeEdit.IsEnabled = $excludeSelected
+    $btn_OverridesExcludeRemove.IsEnabled = $excludeSelected
+}
+
+function Update-DATDriverOverridesView {
+    # Reads the file again and shows both lists, with the editor closed
+    $panel_OverridesEditor.Visibility = 'Collapsed'
+    $panel_OverridesLists.Visibility = 'Visible'
+    $path = Get-DATDriverOverridesPath
+    $list = Get-DATDriverOverrideList -Path $path -SettingsDirectory (Get-DATSettingsDirectory)
+    $txt_OverridesFile.Text = if ($list.Exists) { "Saved in $path" } else { "Saved in $path (created when the first entry is added)" }
+    $script:OverridesEditable = [string]::IsNullOrEmpty($list.Problem)
+    if ($script:OverridesEditable) {
+        $txt_OverridesProblem.Visibility = 'Collapsed'
+    } else {
+        $txt_OverridesProblem.Text = "This file cannot be used as it is, and a build of a model stops on it. Correct it in a text editor and click Refresh. Nothing is changed from here until then.`n$($list.Problem)"
+        $txt_OverridesProblem.Visibility = 'Visible'
+    }
+    $grid_OverridesCustom.ItemsSource = [object[]]@($list.CustomDrivers | ForEach-Object { ConvertTo-DATDriverOverridesRow -Entry $_ -List 'CustomDrivers' })
+    $grid_OverridesExclude.ItemsSource = [object[]]@($list.ExcludeDrivers | ForEach-Object { ConvertTo-DATDriverOverridesRow -Entry $_ -List 'ExcludeDrivers' })
+    Update-DATDriverOverridesControl
+}
+
+function Show-DATDriverOverridesEditor {
+    # Opens the editor in place of the lists, empty for a new entry or with a row's values
+    param (
+        [Parameter(Mandatory)][ValidateSet('CustomDrivers', 'ExcludeDrivers')][string]$List,
+        [object]$Row
+    )
+    $isCustom = $List -eq 'CustomDrivers'
+    $script:OverridesEdit = @{ List = $List; OriginalName = if ($null -ne $Row) { "$($Row.Name)" } else { '' } }
+    $kind = if ($isCustom) { 'Custom Driver' } else { 'Exclude Rule' }
+    $txt_OverridesEditorTitle.Text = if ($null -ne $Row) { "Edit $kind -- $($Row.Name)" } else { "Add $kind" }
+    $panel_OverridesCustomFields.Visibility = if ($isCustom) { 'Visible' } else { 'Collapsed' }
+    $panel_OverridesExcludeFields.Visibility = if ($isCustom) { 'Collapsed' } else { 'Visible' }
+
+    $txt_OverridesName.Text = if ($null -ne $Row) { "$($Row.Name)" } else { '' }
+    $txt_OverridesOEM.Text = if ($null -ne $Row) { @($Row.OEM) -join "`r`n" } else { '' }
+    $txt_OverridesModels.Text = if ($null -ne $Row) { @($Row.Models) -join "`r`n" } else { '' }
+    # A folder that is the entry's name is the default, and is shown as empty
+    $txt_OverridesFolder.Text = if ($isCustom -and $null -ne $Row -and "$($Row.Folder)" -ne "$($Row.Name)") { "$($Row.Folder)" } else { '' }
+    $chk_OverridesReplaceSources.IsChecked = ($isCustom -and $null -ne $Row -and [bool]$Row.ReplaceSources)
+    $chk_OverridesNotifyOnNewer.IsChecked = ($isCustom -and $null -ne $Row -and [bool]$Row.NotifyOnNewer)
+    $txt_OverridesCustomReason.Text = if ($isCustom -and $null -ne $Row) { "$($Row.Reason)" } else { '' }
+    $txt_OverridesClass.Text = if (-not $isCustom -and $null -ne $Row) { "$($Row.Class)" } else { '' }
+    $txt_OverridesProvider.Text = if (-not $isCustom -and $null -ne $Row) { "$($Row.Provider)" } else { '' }
+    $txt_OverridesHardwareId.Text = if (-not $isCustom -and $null -ne $Row) { "$($Row.HardwareId)" } else { '' }
+    $txt_OverridesNamePattern.Text = if (-not $isCustom -and $null -ne $Row) { "$($Row.NamePattern)" } else { '' }
+    $cmb_OverridesReason.SelectedIndex = if (-not $isCustom -and $null -ne $Row -and "$($Row.Reason)" -eq 'Broken') { 1 } else { 0 }
+    $txt_OverridesBrokenVersion.Text = if (-not $isCustom -and $null -ne $Row) { "$($Row.BrokenVersion)" } else { '' }
+    $txt_OverridesNote.Text = if (-not $isCustom -and $null -ne $Row) { "$($Row.Note)" } else { '' }
+
+    $txt_OverridesEditorError.Visibility = 'Collapsed'
+    $panel_OverridesLists.Visibility = 'Collapsed'
+    $panel_OverridesEditor.Visibility = 'Visible'
+    $txt_OverridesName.Focus() | Out-Null
+}
+
+function Save-DATDriverOverridesEditor {
+    # Hands the editor's fields to the module. An entry a build would refuse is not written:
+    # the problems are shown under the fields and the editor stays open.
+    $list = $script:OverridesEdit.List
+    $entry = @{
+        Name   = $txt_OverridesName.Text
+        OEM    = ConvertFrom-DATDriverOverridesListText -Text $txt_OverridesOEM.Text
+        Models = ConvertFrom-DATDriverOverridesListText -Text $txt_OverridesModels.Text
+    }
+    if ($list -eq 'CustomDrivers') {
+        $entry['Folder'] = $txt_OverridesFolder.Text
+        $entry['ReplaceSources'] = [bool]$chk_OverridesReplaceSources.IsChecked
+        $entry['NotifyOnNewer'] = [bool]$chk_OverridesNotifyOnNewer.IsChecked
+        $entry['Reason'] = $txt_OverridesCustomReason.Text
+    } else {
+        $entry['Class'] = $txt_OverridesClass.Text
+        $entry['Provider'] = $txt_OverridesProvider.Text
+        $entry['HardwareId'] = $txt_OverridesHardwareId.Text
+        $entry['NamePattern'] = $txt_OverridesNamePattern.Text
+        $entry['Reason'] = if ($null -ne $cmb_OverridesReason.SelectedItem) { "$($cmb_OverridesReason.SelectedItem.Content)" } else { '' }
+        $entry['BrokenVersion'] = $txt_OverridesBrokenVersion.Text
+        $entry['Note'] = $txt_OverridesNote.Text
+    }
+    try {
+        Set-DATDriverOverrideEntry -Path (Get-DATDriverOverridesPath) -List $list -Entry $entry -OriginalName $script:OverridesEdit.OriginalName
+    } catch {
+        $txt_OverridesEditorError.Text = "Not saved. $($_.Exception.Message)"
+        $txt_OverridesEditorError.Visibility = 'Visible'
+        return
+    }
+    $action = if ($script:OverridesEdit.OriginalName) { 'changed' } else { 'added' }
+    Write-DATActivityLog "Driver Overrides: $list entry '$($txt_OverridesName.Text.Trim())' $action" -Level Info
+    Update-DATDriverOverridesView
+}
+
+function Remove-DATDriverOverridesRow {
+    # Asks, then takes the selected row's entry out of the file
+    param (
+        [Parameter(Mandatory)][ValidateSet('CustomDrivers', 'ExcludeDrivers')][string]$List,
+        [object]$Row
+    )
+    if ($null -eq $Row) { return }
+    $message = if ($List -eq 'CustomDrivers') {
+        "Remove the custom driver '$($Row.Name)'? It is no longer added to any model, and the next build of its models makes a new package without it. The folder and its files stay on the disk."
+    } else {
+        "Remove the exclude rule '$($Row.Name)'? The driver it keeps out comes back at the next build of its models."
+    }
+    $confirmed = Show-DATConfirmDialog -Title 'Remove From Driver Overrides' -Type Warning -Message $message -ConfirmLabel 'Remove' -CancelLabel 'Cancel'
+    if (-not $confirmed) { return }
+    try {
+        Remove-DATDriverOverrideEntry -Path (Get-DATDriverOverridesPath) -List $List -Name "$($Row.Name)"
+        Write-DATActivityLog "Driver Overrides: $List entry '$($Row.Name)' removed" -Level Info
+    } catch {
+        Show-DATInfoDialog -Title 'Not Removed' -Type Error -Message "$($_.Exception.Message)"
+    }
+    Update-DATDriverOverridesView
+}
+
+$grid_OverridesCustom.Add_SelectionChanged({ Update-DATDriverOverridesControl })
+$grid_OverridesExclude.Add_SelectionChanged({ Update-DATDriverOverridesControl })
+$btn_OverridesRefresh.Add_Click({ Update-DATDriverOverridesView })
+
+$btn_OverridesCustomAdd.Add_Click({ Show-DATDriverOverridesEditor -List 'CustomDrivers' })
+$btn_OverridesCustomEdit.Add_Click({
+    if ($null -ne $grid_OverridesCustom.SelectedItem) { Show-DATDriverOverridesEditor -List 'CustomDrivers' -Row $grid_OverridesCustom.SelectedItem }
+})
+$btn_OverridesCustomRemove.Add_Click({ Remove-DATDriverOverridesRow -List 'CustomDrivers' -Row $grid_OverridesCustom.SelectedItem })
+
+$btn_OverridesExcludeAdd.Add_Click({ Show-DATDriverOverridesEditor -List 'ExcludeDrivers' })
+$btn_OverridesExcludeEdit.Add_Click({
+    if ($null -ne $grid_OverridesExclude.SelectedItem) { Show-DATDriverOverridesEditor -List 'ExcludeDrivers' -Row $grid_OverridesExclude.SelectedItem }
+})
+$btn_OverridesExcludeRemove.Add_Click({ Remove-DATDriverOverridesRow -List 'ExcludeDrivers' -Row $grid_OverridesExclude.SelectedItem })
+
+$btn_OverridesBrowse.Add_Click({
+    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dialog.Description = "Select a folder containing driver INF files"
+    if ($dialog.ShowDialog() -eq 'OK') {
+        $txt_OverridesFolder.Text = $dialog.SelectedPath
+    }
+})
+$btn_OverridesSave.Add_Click({ Save-DATDriverOverridesEditor })
+$btn_OverridesCancel.Add_Click({ Update-DATDriverOverridesView })
+
+# Read the file each time the view is opened, so a change made in a text editor is shown
+$nav_DriverOverrides = $Window.FindName('nav_DriverOverrides')
+$nav_DriverOverrides.Add_Click({
+    try { Update-DATDriverOverridesView } catch { Write-DATActivityLog "Driver Overrides could not be read: $($_.Exception.Message)" -Level Error }
+})
+
+#endregion Driver Overrides
 
 #region Support This Project
 
