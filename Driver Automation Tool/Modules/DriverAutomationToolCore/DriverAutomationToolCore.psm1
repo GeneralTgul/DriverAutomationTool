@@ -17139,7 +17139,10 @@ function ConvertTo-DATDellReportHtml {
         $same = ($fromPack -or ($samePack -and -not $packOlder)) -and $sourceCells[0].State -eq 'good' -and $sourceCells[1].State -eq 'good'
 
         $idCount = if ("$($r.Included_HardwareIdCount)") { "$($r.Included_HardwareIdCount)" } else { "$($r.DriverPack_HardwareIdCount)" }
-        $class = @($(if ($same) { 'same' }), $(if (-not $in) { 'out' }), $(if ($compared -and "$($r.Change)" -in '', 'Unchanged') { 'unch' }) | Where-Object { $_ }) -join ' '
+        $class = @($(if ($same) { 'same' }), $(if (-not $in) { 'out' }) | Where-Object { $_ }) -join ' '
+        # A row the second filter hides: no change, or no mark at all. Added apart, as Windows PowerShell 5.1
+        # drops the third of three such elements when the first two are empty
+        if ($compared -and (-not "$($r.Change)" -or "$($r.Change)" -eq 'Unchanged')) { $class = "$class unch".Trim() }
         [void]$table.Append("<tr class=`"$class`"><td>$(& $enc $r.Category)</td><td>$(& $enc $r.Driver)$(if ($idCount) { "<small>$(& $enc $idCount) hardware IDs</small>" })</td>")
         [void]$table.Append($packCell).Append($sourceCells[0].Html).Append($sourceCells[1].Html)
         [void]$table.Append("<td>$(if ($in) { "<b>$(& $enc $got)</b> $(& $enc $r.Included_Version)<small>$(& $enc $source)</small>" } else { '<b>Not packaged</b>' })$(& $badge $r.Change $r.Previous_Id $r.Previous_Version)<small>$(& $enc $r.Result)</small>$(if ("$($r.Note)") { "<details><summary>Note</summary>$(& $enc $r.Note)</details>" })</td></tr>`n")
