@@ -3660,6 +3660,280 @@ function Test-DATCustomDriverHashChanged {
     return ("$($Entry.customDriverHash)" -ne "$CurrentHash")
 }
 
+function Get-DATDriverPackRevisionPath {
+    <#
+    .SYNOPSIS
+        Returns the full path to the driver pack revision file under Settings
+        (DriverPackRevisions.json, see Get-DATDriverPackVersion).
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+    return (Join-Path (Get-DATSettingsDirectory) 'DriverPackRevisions.json')
+}
+
+function Get-DATDriverPackRevisionKey {
+    <#
+    .SYNOPSIS
+        Builds a stable key for an OEM/model/OS/build/architecture combination in the driver
+        pack revision file.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$OEM,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Model,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$OSVersion,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Build,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Architecture
+    )
+    return ("{0}|{1}|{2}|{3}|{4}" -f $OEM.Trim(), $Model.Trim(), $OSVersion.Trim(), $Build.Trim(), $Architecture.Trim())
+}
+
+function Get-DATDriverPackRevisionState {
+    <#
+    .SYNOPSIS
+        Loads the driver pack revision file as a hashtable. Missing/corrupt files yield empty.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param()
+    $path = Get-DATDriverPackRevisionPath
+    $state = @{}
+    if (Test-Path -LiteralPath $path) {
+        try {
+            $raw = Get-Content -LiteralPath $path -Raw -ErrorAction Stop
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                $obj = $raw | ConvertFrom-Json -ErrorAction Stop
+                foreach ($prop in $obj.PSObject.Properties) {
+                    $state[$prop.Name] = $prop.Value
+                }
+            }
+        } catch {
+            Write-DATLogEntry -Value "[Warning] - Driver pack revision file unreadable, treating as empty: $($_.Exception.Message)" -Severity 2
+            $state = @{}
+        }
+    }
+    return $state
+}
+
+function Split-DATDriverPackRevision {
+    <#
+    .SYNOPSIS
+        Splits a package version into the OEM's version (Base) and the custom driver revision
+        after it (Revision, 0 without one): A07.1 is A07 and 1, 4.00 A 1.2 is 4.00 A 1 and 2.
+    .DESCRIPTION
+        A version that is only numbers and dots (26.091.15004.0) is returned whole: its last
+        segment cannot be told from a revision, and it compares segment by segment anyway. With
+        -BaseVersion the OEM's version is known, and any scheme is split: Revision is 0 for the
+        base itself, the number for <base>.<number>, and -1 for another version.
+    #>
+    [CmdletBinding()]
+    param (
+        [AllowNull()][AllowEmptyString()][string]$Version,
+        [AllowNull()][AllowEmptyString()][string]$BaseVersion
+    )
+    $v = "$Version".Trim()
+    if ($PSBoundParameters.ContainsKey('BaseVersion')) {
+        $base = "$BaseVersion".Trim()
+        $revision = -1
+        if ($base -and $v -ieq $base) {
+            $revision = 0
+        } elseif ($base -and $v.Length -gt ($base.Length + 1) -and $v.Substring(0, $base.Length + 1) -ieq "$base." -and $v.Substring($base.Length + 1) -match '^\d{1,6}$') {
+            $revision = [int]$v.Substring($base.Length + 1)
+        }
+        return [pscustomobject]@{ Base = $base; Revision = $revision }
+    }
+    if ($v -notmatch '^[vV]?\d+(?:\.\d+)+$' -and $v -match '^(.+)\.(\d{1,6})$') {
+        return [pscustomobject]@{ Base = $Matches[1]; Revision = [int]$Matches[2] }
+    }
+    return [pscustomobject]@{ Base = $v; Revision = 0 }
+}
+
+function Resolve-DATDriverPackRevision {
+    <#
+    .SYNOPSIS
+        Decides the version of a driver pack build: the OEM's version, or that version with a
+        revision (A07.1) when the model's custom drivers make the package differ from the OEM's.
+    .DESCRIPTION
+        A driver pack keeps the OEM's version until the OEM releases a new pack, so a change in
+        Settings\DriverOverrides.json or in a custom driver folder would never give a new
+        package. The revision counts those changes for one OEM version:
+          no custom drivers, none before        A07      (as without this function)
+          first build with custom drivers       A07.1
+          same custom drivers again             A07.1    (the caller's version check skips it)
+          a folder or entry changed             A07.2
+          the last entry removed                A07.3    (the OEM's content, but never A07 again:
+                                                         a later build always has the higher version)
+          the OEM releases A08                  A08.1 with custom drivers, A08 without
+        A package named after the OEM's version alone therefore never holds custom drivers.
+        Entry is the saved record of the last build (baseVersion, revision, customDriverHash).
+        ExistingVersions are the versions already published under the package's name: a
+        revision above the saved one (the file was lost or restored) was built from content
+        this function does not know, so the build gets the next number after it. Reads only.
+    #>
+    [CmdletBinding()]
+    param (
+        [AllowNull()][object]$Entry,
+        [AllowNull()][AllowEmptyString()][string]$BaseVersion,
+        [AllowNull()][AllowEmptyString()][string]$CurrentHash,
+        [AllowNull()][AllowEmptyCollection()][string[]]$ExistingVersions = @()
+    )
+    $base = "$BaseVersion".Trim()
+    $hash = "$CurrentHash"
+    $result = [pscustomobject]@{ Version = $base; BaseVersion = $base; Revision = 0; CustomDriverHash = $hash; Reason = 'None' }
+    if ([string]::IsNullOrEmpty($base)) { return $result }
+
+    $published = 0
+    foreach ($existing in @($ExistingVersions)) {
+        $number = (Split-DATDriverPackRevision -Version $existing -BaseVersion $base).Revision
+        if ($number -gt $published) { $published = $number }
+    }
+    $known = ($null -ne $Entry -and "$($Entry.baseVersion)".Trim() -ieq $base)
+    $saved = 0
+    if ($known) { [void][int]::TryParse("$($Entry.revision)", [ref]$saved) }
+
+    if ($published -gt $saved) {
+        $result.Revision = $published + 1
+        $result.Reason = 'Unknown'
+    } elseif ($known -and "$($Entry.customDriverHash)" -eq $hash) {
+        $result.Revision = $saved
+        $result.Reason = if ($saved -gt 0) { 'Unchanged' } else { 'None' }
+    } elseif ($known) {
+        $result.Revision = $saved + 1
+        $result.Reason = if ($hash) { 'Changed' } else { 'Removed' }
+    } elseif ($hash) {
+        $result.Revision = 1
+        $result.Reason = 'First'
+    }
+    if ($result.Revision -gt 0) { $result.Version = "$base.$($result.Revision)" }
+    return $result
+}
+
+function Get-DATDriverPackVersion {
+    <#
+    .SYNOPSIS
+        The version a driver pack build of an OEM and model gets now: the OEM's version, with a
+        custom driver revision when one applies (Resolve-DATDriverPackRevision).
+    .DESCRIPTION
+        Reads Settings\DriverPackRevisions.json and the model's custom drivers as they are now
+        (Get-DATModelCustomDriverHash, which throws for a file or folder that is not valid).
+        Without custom drivers, now and at every earlier build, the OEM's version is returned
+        unchanged and nothing is written. Latest Drivers builds do not use this: their version
+        is the build date and their manifests hold the hash. Reads only; Save-DATDriverPackRevision
+        records a build.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory)][AllowEmptyString()][string]$OEM,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Model,
+        [AllowEmptyString()][string]$OSVersion = '',
+        [AllowEmptyString()][string]$Build = '',
+        [AllowEmptyString()][string]$Architecture = '',
+        [AllowNull()][AllowEmptyString()][string]$BaseVersion,
+        [AllowNull()][AllowEmptyCollection()][string[]]$ExistingVersions = @()
+    )
+    $key = Get-DATDriverPackRevisionKey -OEM $OEM -Model $Model -OSVersion $OSVersion -Build $Build -Architecture $Architecture
+    if ([string]::IsNullOrWhiteSpace($BaseVersion) -or $global:DATDriverPackExplorerRun) {
+        $resolved = Resolve-DATDriverPackRevision -Entry $null -BaseVersion $BaseVersion -CurrentHash ''
+    } else {
+        $state = Get-DATDriverPackRevisionState
+        $currentHash = Get-DATModelCustomDriverHash -OEM $OEM -Model $Model
+        $resolved = Resolve-DATDriverPackRevision -Entry $state[$key] -BaseVersion $BaseVersion -CurrentHash $currentHash -ExistingVersions $ExistingVersions
+    }
+    $resolved | Add-Member -NotePropertyName Key -NotePropertyValue $key
+    $resolved | Add-Member -NotePropertyName Label -NotePropertyValue "$OEM $Model"
+    return $resolved
+}
+
+function Get-DATDriverPackRevisionMessage {
+    <#
+    .SYNOPSIS
+        One log line that says why a driver pack build has a custom driver revision, or '' when
+        the version is the OEM's own.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param (
+        [AllowNull()][object]$Resolution
+    )
+    if ($null -eq $Resolution -or [int]$Resolution.Revision -le 0) { return '' }
+    $why = switch ("$($Resolution.Reason)") {
+        'First'     { "has custom drivers, so it is not the OEM's package" }
+        'Changed'   { "has other custom drivers than the last package of v$($Resolution.BaseVersion)" }
+        'Removed'   { "no longer has custom drivers, and the last package of v$($Resolution.BaseVersion) had them" }
+        'Unknown'   { "follows a published revision that was built from custom drivers this installation has no record of" }
+        default     { "has the same custom drivers as the last package" }
+    }
+    return "Driver pack v$($Resolution.BaseVersion) for $($Resolution.Label) $why -- package version $($Resolution.Version)"
+}
+
+function Save-DATDriverPackRevision {
+    <#
+    .SYNOPSIS
+        Records a packaged driver pack build in Settings\DriverPackRevisions.json, so the next
+        build can tell whether the custom drivers changed. Never throws.
+    .DESCRIPTION
+        Takes what Get-DATDriverPackVersion returned for the build. A build without a revision
+        and without custom drivers has nothing to remember: its record is removed, and a file
+        that does not exist is not created.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [AllowNull()][object]$Resolution
+    )
+    if ($null -eq $Resolution -or [string]::IsNullOrEmpty("$($Resolution.Key)") -or [string]::IsNullOrEmpty("$($Resolution.BaseVersion)")) { return $true }
+    # A Driver Pack Explorer lookup builds nothing, so it must not change what the next build compares against
+    if ($global:DATDriverPackExplorerRun) { return $true }
+    $path = Get-DATDriverPackRevisionPath
+    $plain = ([int]$Resolution.Revision -le 0 -and [string]::IsNullOrEmpty("$($Resolution.CustomDriverHash)"))
+    if ($plain -and -not (Test-Path -LiteralPath $path)) { return $true }
+    try {
+        $state = Get-DATDriverPackRevisionState
+        if ($plain) {
+            if (-not $state.ContainsKey($Resolution.Key)) { return $true }
+            $state.Remove($Resolution.Key)
+        } else {
+            $state[$Resolution.Key] = [pscustomobject]@{
+                baseVersion      = "$($Resolution.BaseVersion)"
+                revision         = [int]$Resolution.Revision
+                version          = "$($Resolution.Version)"
+                customDriverHash = "$($Resolution.CustomDriverHash)"
+                lastBuilt        = (Get-Date).ToUniversalTime().ToString('o')
+            }
+        }
+        $json = $state | ConvertTo-Json -Depth 6
+        $tmp = "$path.tmp"
+        Set-Content -LiteralPath $tmp -Value $json -Encoding UTF8 -ErrorAction Stop
+        Move-Item -LiteralPath $tmp -Destination $path -Force -ErrorAction Stop
+        return $true
+    } catch {
+        Write-DATLogEntry -Value "[Warning] - Failed to save the driver pack revision file: $($_.Exception.Message)" -Severity 2
+        return $false
+    }
+}
+
+function Test-DATDriverPackBuild {
+    <#
+    .SYNOPSIS
+        True when a model is built from the OEM's driver pack, and false when it is a Latest
+        Drivers build (HP, Dell and Lenovo with that build type, and every reference row).
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param (
+        [AllowEmptyString()][string]$OEM,
+        [AllowEmptyString()][string]$CatalogSource = ''
+    )
+    if ($OEM -notin @('HP', 'Dell', 'Lenovo')) { return $true }
+    $buildType = ''
+    if (-not [string]::IsNullOrEmpty($global:RegPath)) {
+        $buildType = "$((Get-ItemProperty -Path $global:RegPath -Name 'HPDriverPackSource' -ErrorAction SilentlyContinue).HPDriverPackSource)"
+    }
+    return ((Resolve-DATDriverBuildType -OEM $OEM -CatalogSource $CatalogSource -BuildType $buildType) -ne 'SoftPaqs')
+}
+
 function Get-DATModelCustomDriver {
     <#
     .SYNOPSIS
@@ -9615,6 +9889,28 @@ function Start-DATModelProcessing {
                 # change naming conventions (e.g. "PA14250" vs "Pro Laptops PA14250")
                 $coreModelId = ($modelName -split '\s+')[-1]
 
+                # Driver pack builds with persistent custom drivers (Settings\DriverOverrides.json):
+                # the pack keeps the OEM's version when only the custom drivers change, so the
+                # checks below would see the package as current. The version gets a revision
+                # (A07.1) instead -- see Resolve-DATDriverPackRevision. The download is still
+                # asked for the OEM's version. Without custom drivers nothing changes here.
+                $driverPackBaseVersion = $catalogDriverVersion
+                $publishedDriverVersions = @()
+                if (-not [string]::IsNullOrEmpty($catalogDriverVersion) -and $RunningMode -ne 'Download Only' -and (Test-DATDriverPackBuild -OEM $oem -CatalogSource $modelCatalogSource)) {
+                    $revisionPkgNames = @("$driverNamePrefix - $oem $modelName - $osPkgLabel $arch", "$driverNamePrefix - $oem $coreModelId - $osPkgLabel $arch")
+                    $publishedDriverVersions = if ($RunningMode -eq 'Configuration Manager') {
+                        @($revisionPkgNames | ForEach-Object { $cmPkgVersionsByName[$_] } | Where-Object { $_ })
+                    } elseif ($RunningMode -eq 'Intune') {
+                        @($cachedIntuneApps | Where-Object { $_.displayName -in $revisionPkgNames } | ForEach-Object { "$($_.displayVersion)" })
+                    } else { @() }
+                    $driverPackRevision = Get-DATDriverPackVersion -OEM $oem -Model $modelName -OSVersion $windowsVersion -Build $windowsBuild `
+                        -Architecture $arch -BaseVersion $catalogDriverVersion -ExistingVersions $publishedDriverVersions
+                    if ($driverPackRevision.Version -ne $catalogDriverVersion) {
+                        Write-DATLogEntry -Value "[$currentIndex/$totalModels] $(Get-DATDriverPackRevisionMessage -Resolution $driverPackRevision)" -Severity 1
+                        $catalogDriverVersion = $driverPackRevision.Version
+                    }
+                }
+
                 if ($RunningMode -eq 'Configuration Manager') {
                     $cmDriverPkgName = "$driverNamePrefix - $oem $modelName - $osPkgLabel $arch"
                     Write-DATLogEntry -Value "[$currentIndex/$totalModels] Checking for existing ConfigMgr package: $cmDriverPkgName (catalog v${catalogDriverVersion})" -Severity 1
@@ -9818,9 +10114,10 @@ function Start-DATModelProcessing {
                     -RunningMode $RunningMode `
                     -CustomDriverPath $customDriverPath `
                     -CatalogDownloadURL $modelDownloadURL `
-                    -CatalogVersion $catalogDriverVersion `
+                    -CatalogVersion $driverPackBaseVersion `
                     -ForceRebuild:$modelForceUpdate `
                     -ExistingPackageIds $existingRemoteIds `
+                    -ExistingPackageVersions $publishedDriverVersions `
                     -VerifyRemoteExistence:$verifyRemote `
                     -ExtractDownloadOnlyContent $ExtractDownloadOnlyContent `
                     -CatalogSource $modelCatalogSource `
@@ -16500,6 +16797,9 @@ function Invoke-DATOEMDownloadModule {
         [string]$CatalogVersion,
         [switch]$ForceRebuild,
         [string[]]$ExistingPackageIds = @(),
+        # Versions already published under the package's name, for the custom driver revision of a
+        # driver pack build (see Resolve-DATDriverPackRevision)
+        [string[]]$ExistingPackageVersions = @(),
         [switch]$VerifyRemoteExistence,
         [bool]$ExtractDownloadOnlyContent = $true,
         # Source of the DAT API catalog row the model was listed from. A reference row (HPReference,
@@ -18033,6 +18333,17 @@ New-HPDriverPack -Platform "$PlatformID" -Os "$HPOS" -OSVer "$WindowsBuild" -For
             Destination  = $packageDest
             Platform     = $packagingPlatform
         }
+        # A driver pack with persistent custom drivers gets a revision after the OEM's version
+        # (A07.1, see Resolve-DATDriverPackRevision). Latest Drivers builds returned above.
+        $driverPackRevision = $null
+        if (-not [string]::IsNullOrEmpty($catalogVersion) -and $RunningMode -ne 'Download Only') {
+            $driverPackRevision = Get-DATDriverPackVersion -OEM $OEM -Model $Model -OSVersion $WindowsVersion -Build $WindowsBuild `
+                -Architecture $Architecture -BaseVersion $catalogVersion -ExistingVersions $ExistingPackageVersions
+            if ($driverPackRevision.Version -ne "$catalogVersion") {
+                Write-DATLogEntry -Value "[$OEM] $(Get-DATDriverPackRevisionMessage -Resolution $driverPackRevision)" -Severity 1
+                $catalogVersion = $driverPackRevision.Version
+            }
+        }
         if (-not [string]::IsNullOrEmpty($catalogVersion)) {
             $packagingParams['PackageVersion'] = "$catalogVersion"
         }
@@ -18046,6 +18357,7 @@ New-HPDriverPack -Platform "$PlatformID" -Os "$HPOS" -OSVer "$WindowsBuild" -For
             $packagingParams['CustomDriverPath'] = $CustomDriverPath
         }
         $null = Invoke-DATDriverFilePackaging @packagingParams
+        $null = Save-DATDriverPackRevision -Resolution $driverPackRevision
     }
 
     # Return the catalog version so callers can use it in pipeline metadata
@@ -20505,8 +20817,12 @@ function Test-DATCatalogVersionOlder {
         return $null
     }
 
-    $catalog = & $parse $CatalogVersion
-    $existing = & $parse $ExistingVersion
+    # A custom driver revision (A07.1, see Resolve-DATDriverPackRevision) is not part of the
+    # OEM's scheme: the OEM versions are compared first, and the revisions only when they are equal.
+    $catalogParts = Split-DATDriverPackRevision -Version $CatalogVersion
+    $existingParts = Split-DATDriverPackRevision -Version $ExistingVersion
+    $catalog = & $parse $catalogParts.Base
+    $existing = & $parse $existingParts.Base
     if ($null -eq $catalog -or $null -eq $existing -or $catalog.Scheme -ne $existing.Scheme) { return $false }
 
     # Compare segment by segment; a missing segment counts as 0 (4.0 equals 4.00.0)
@@ -20517,7 +20833,7 @@ function Test-DATCatalogVersionOlder {
         if ($c -lt $e) { return $true }
         if ($c -gt $e) { return $false }
     }
-    return $false
+    return ($catalogParts.Revision -lt $existingParts.Revision)
 }
 
 function Invoke-DATPackageRetention {
