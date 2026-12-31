@@ -229,6 +229,18 @@ Assert-That (@($partial.Manifest.customDrivers)[0].PSObject.Properties.Name -not
 Set-Overrides @(@{ Name = 'NVIDIA-573.24'; OEM = @('Dell'); Models = @('Latitude 5440'); ReplaceSources = $true; AllowPartialOverlap = $false })
 $oldField = Invoke-TestBuild
 Assert-That ($oldField.Error -eq '' -and @($oldField.Files | Where-Object { $_ -like 'Video_NVIDIA_F1K2T/*' }).Count -eq 0 -and $oldField.Manifest.customDriverHash -eq $partial.Manifest.customDriverHash) 'AllowPartialOverlap in a file from an earlier draft is ignored: the same build, the same hash'
+# A real overlap leaves thousands of IDs: the log line names five and counts the rest, the manifest has them all
+$manyStaging = Join-Path $root 'Staging'
+New-LatestStaging $manyStaging
+$manyIds = @(0..11 | ForEach-Object { 'PCI\VEN_10DE&DEV_25B6&SUBSYS_{0:X4}1028' -f (0x0B00 + $_) })
+New-TestInf -Path (Join-Path $manyStaging 'Video_NVIDIA_F1K2T\Display.Driver\nvdm.inf') -Ids (@('PCI\VEN_10DE&DEV_25B6') + $manyIds) -Version '32.0.15.9999' -Provider 'NVIDIA'
+$many = Invoke-TestBuild -KeepStaging
+$manyLine = @($many.Log | Where-Object { $_ -like "2 *also installs on 13 hardware ID(s)*left without a driver: *" })
+Assert-That ($many.Error -eq '' -and $manyLine.Count -eq 1) 'a partial overlap with many IDs warns once, with the number'
+$manyListed = @([regex]::Matches(($manyLine -join ''), '(PCI|HDAUDIO)\\[^, ]+') | ForEach-Object { $_.Value })
+Assert-That ($manyListed.Count -eq 5 -and ($manyLine -join '') -like '*(and 8 more; the full list is uncoveredHardwareIds in DATDriverManifest.json)') 'the log line names five of them and says how many more there are'
+Assert-That (@(@($many.Manifest.removedForCustom)[0].uncoveredHardwareIds).Count -eq 13 -and @($manyListed | Where-Object { @(@($many.Manifest.removedForCustom)[0].uncoveredHardwareIds) -notcontains $_ }).Count -eq 0) 'and the manifest has all of them'
+Assert-That (($partial.Log -join '') -notlike '*more; the full list*') 'five IDs or fewer are all named, with nothing added'
 # A second custom folder that covers the rest: nothing is left without a driver
 New-TestInf -Path (Join-Path $customRoot 'NVIDIA-Rest\rest.inf') -Ids @('HDAUDIO\FUNC_01&VEN_10DE', 'PCI\VEN_10DE&DEV_25B8') -Provider 'NVIDIA'
 Set-Overrides @(@{ Name = 'NVIDIA-573.24'; OEM = @('Dell'); Models = @('*'); ReplaceSources = $true }, @{ Name = 'NVIDIA-Rest'; OEM = @('Dell'); Models = @('*') })

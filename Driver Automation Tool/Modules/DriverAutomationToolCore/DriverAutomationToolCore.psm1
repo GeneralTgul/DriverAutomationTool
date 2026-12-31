@@ -4089,8 +4089,9 @@ function Invoke-DATCustomDriverInjection {
             foreach ($overlap in $overlaps) {
                 $uncovered = @($overlap.UncoveredHardwareIds)
                 if ($uncovered.Count -gt 0) {
-                    $sample = @($uncovered | Select-Object -First 20) -join ', '
-                    $more = if ($uncovered.Count -gt 20) { " (and $($uncovered.Count - 20) more, all in DATDriverManifest.json)" } else { '' }
+                    # The log line names a few IDs; a real overlap can leave thousands, and the manifest has them all
+                    $sample = @($uncovered | Select-Object -First 5) -join ', '
+                    $more = if ($uncovered.Count -gt 5) { " (and $($uncovered.Count - 5) more; the full list is uncoveredHardwareIds in DATDriverManifest.json)" } else { '' }
                     Write-DATLogEntry -Value "[$OEM] [Warning] - Custom driver '$($entry.Name)': the source component $($overlap.RelativePath) also installs on $($uncovered.Count) hardware ID(s) the custom driver does not cover, which are left without a driver: $sample$more" -Severity 2
                 }
                 $removed.Add([ordered]@{
