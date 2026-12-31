@@ -13946,6 +13946,25 @@ function Get-DATSharedDriverCacheRetentionDays {
     return $days
 }
 
+function Get-DATSharedDriverCacheMaxSizeGB {
+    <#
+    .SYNOPSIS
+        Returns the largest size the shared driver cache may have, in GB. 0, the default, is no
+        limit. Reads the 'SharedDriverCacheMaxSizeGB' registry value (DWord). Above the limit, the
+        files used longest ago are removed (Remove-DATSharedDriverCacheOversize).
+    #>
+    [CmdletBinding()]
+    [OutputType([int])]
+    param()
+    $size = 0
+    try {
+        $v = (Get-ItemProperty -Path $global:RegPath -Name 'SharedDriverCacheMaxSizeGB' -ErrorAction SilentlyContinue).SharedDriverCacheMaxSizeGB
+        $parsed = 0
+        if ($null -ne $v -and [int]::TryParse("$v", [ref]$parsed) -and $parsed -ge 0) { $size = $parsed }
+    } catch { }
+    return $size
+}
+
 function Get-DATSharedDriverCacheRoot {
     <#
     .SYNOPSIS
@@ -14241,11 +14260,13 @@ function Get-DATSharedDriverCacheReference {
     .SYNOPSIS
         Returns every cache file (<key>/<file name>) that some model's latest list uses, for one OEM.
     .DESCRIPTION
-        Returns an object with Readable, Entries and Expired. Readable is $false when a model's
-        list could not be read: nothing is then known to be unused, and the caller removes nothing.
-        With -RetentionDays above 0, the list of a model that has not been built for that many days
-        does not count: its files are not in Entries, and the list is in Expired (Path, Model, Days).
-        A list without a readable date counts.
+        Returns an object with Readable, Entries, Expired and LastUsed. Readable is $false when a
+        model's list could not be read: nothing is then known to be unused, and the caller removes
+        nothing. With -RetentionDays above 0, the list of a model that has not been built for that
+        many days does not count: its files are not in Entries, and the list is in Expired (Path,
+        Model, Days). A list without a readable date counts. LastUsed gives, for each file in
+        Entries, when a build of a model that uses it last started (UTC): the newest date of the
+        lists that have it, and now for a list without a readable date.
     #>
     [CmdletBinding()]
     param (
@@ -14256,6 +14277,7 @@ function Get-DATSharedDriverCacheReference {
     $dir = Join-Path -Path (Join-Path -Path $Root -ChildPath $OEM) -ChildPath '_References'
     $entries = [System.Collections.Generic.List[string]]::new()
     $expired = [System.Collections.Generic.List[object]]::new()
+    $lastUsed = [System.Collections.Generic.Dictionary[string, datetime]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $readable = $true
     foreach ($file in @(Get-ChildItem -LiteralPath $dir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
         # Another build may be saving its list right now: try again before giving up
@@ -14265,24 +14287,27 @@ function Get-DATSharedDriverCacheReference {
             try { $list = Get-Content -LiteralPath $file.FullName -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $list = $null }
         }
         if ($null -eq $list) { $readable = $false; continue }
-        if ($RetentionDays -gt 0) {
-            # ConvertFrom-Json gives the date as a string in Windows PowerShell and as a date in PowerShell 7
-            $updated = $null
-            try {
-                $updated = if ($list.updated -is [datetime]) { $list.updated } elseif ("$($list.updated)") {
-                    [datetime]::Parse("$($list.updated)", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind) }
-            } catch { $updated = $null }
-            if ($null -ne $updated) {
-                $age = [int][math]::Floor(((Get-Date).ToUniversalTime() - $updated.ToUniversalTime()).TotalDays)
-                if ($age -ge $RetentionDays) {
-                    $expired.Add([pscustomobject]@{ Path = $file.FullName; Model = "$($list.model)"; Days = $age })
-                    continue
-                }
+        # ConvertFrom-Json gives the date as a string in Windows PowerShell and as a date in PowerShell 7
+        $updated = $null
+        try {
+            $updated = if ($list.updated -is [datetime]) { $list.updated } elseif ("$($list.updated)") {
+                [datetime]::Parse("$($list.updated)", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind) }
+        } catch { $updated = $null }
+        if ($RetentionDays -gt 0 -and $null -ne $updated) {
+            $age = [int][math]::Floor(((Get-Date).ToUniversalTime() - $updated.ToUniversalTime()).TotalDays)
+            if ($age -ge $RetentionDays) {
+                $expired.Add([pscustomobject]@{ Path = $file.FullName; Model = "$($list.model)"; Days = $age })
+                continue
             }
         }
-        foreach ($entry in @($list.files)) { if ($entry) { $entries.Add("$entry") } }
+        $used = if ($null -ne $updated) { $updated.ToUniversalTime() } else { (Get-Date).ToUniversalTime() }
+        foreach ($entry in @($list.files)) {
+            if (-not $entry) { continue }
+            $entries.Add("$entry")
+            if (-not $lastUsed.ContainsKey("$entry") -or $lastUsed["$entry"] -lt $used) { $lastUsed["$entry"] = $used }
+        }
     }
-    return [pscustomobject]@{ Readable = $readable; Entries = $entries.ToArray(); Expired = $expired.ToArray() }
+    return [pscustomobject]@{ Readable = $readable; Entries = $entries.ToArray(); Expired = $expired.ToArray(); LastUsed = $lastUsed }
 }
 
 function Get-DATSharedDriverCacheEntry {
@@ -14387,6 +14412,91 @@ function Remove-DATSharedDriverCacheUnused {
     return $removed.ToArray()
 }
 
+function Remove-DATSharedDriverCacheOversize {
+    <#
+    .SYNOPSIS
+        Keeps the shared driver cache within its largest size (SharedDriverCacheMaxSizeGB, 0 = no
+        limit): while the files of all OEMs together are larger, the file used longest ago is
+        removed. Returns what was removed, each as <OEM>/<key>/<file name>.
+    .DESCRIPTION
+        A file was last used when a build of a model that has it in its list last started, the
+        same date the retention time goes by (Get-DATSharedDriverCacheReference); a file in no
+        list goes first. The size is that of the files in the cache, each counted once.
+        -Keep names the files (<key>/<file name>, of -KeepOEM) of the build that is running: they
+        stay, also when the cache is then still above the limit, which the log says. A file that
+        is larger than the whole limit is removed even so. An entry another build holds the lock
+        of is left alone, and so is everything when a model's list cannot be read.
+        Removing a file from the cache never breaks a build: a model's download folder has its own
+        hard link or copy. For the same reason the disk space of a removed file is only freed once
+        the hard links to it in the models' download folders are gone too; the log says how much
+        of what was removed is still held that way.
+    #>
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param (
+        [Parameter(Mandatory)][string]$Root,
+        [long]$MaxBytes = ([long]((Get-DATSharedDriverCacheMaxSizeGB) * 1GB)),
+        [AllowEmptyString()][string]$KeepOEM = '',
+        [AllowEmptyCollection()][string[]]$Keep = @()
+    )
+    $removed = [System.Collections.Generic.List[string]]::new()
+    if ($MaxBytes -le 0) { return $removed.ToArray() }
+    $keepSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in @($Keep)) { if ($entry) { [void]$keepSet.Add("$KeepOEM/$entry") } }
+    $files = [System.Collections.Generic.List[object]]::new()
+    [long]$total = 0
+    foreach ($oemDir in @(Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue)) {
+        $references = Get-DATSharedDriverCacheReference -Root $Root -OEM $oemDir.Name
+        if (-not $references.Readable) {
+            Write-DATLogEntry -Value "[Cache] Shared driver cache: a model's list of files could not be read -- the size limit is not applied this run" -Severity 2
+            return $removed.ToArray()
+        }
+        foreach ($entry in @(Get-DATSharedDriverCacheEntry -Root $Root -OEM $oemDir.Name)) {
+            $key, $fileName = $entry -split '/', 2
+            $item = Get-Item -LiteralPath (Join-Path -Path (Join-Path -Path $oemDir.FullName -ChildPath $key) -ChildPath $fileName) -Force -ErrorAction SilentlyContinue
+            if ($null -eq $item) { continue }
+            $files.Add([pscustomobject]@{ Name = "$($oemDir.Name)/$entry"; Path = $item.FullName; Length = [long]$item.Length
+                LastUsed = $(if ($references.LastUsed.ContainsKey($entry)) { $references.LastUsed[$entry] } else { [datetime]::MinValue }) })
+            $total += [long]$item.Length
+        }
+    }
+    if ($total -le $MaxBytes) { return $removed.ToArray() }
+    $limitText = '{0:N2} GB' -f ($MaxBytes / 1GB)
+    [long]$removedBytes = 0; [long]$linkedBytes = 0; [long]$keptBytes = 0; $busy = 0
+    foreach ($file in @($files | Sort-Object -Property LastUsed, Name)) {
+        if ($total -le $MaxBytes) { break }
+        if ($keepSet.Contains($file.Name) -and $file.Length -le $MaxBytes) { $keptBytes += $file.Length; continue }
+        $lock = Lock-DATSharedDriverCacheEntry -Directory (Split-Path -Path $file.Path -Parent) -TimeoutSeconds 0
+        if ($null -eq $lock) { $busy++; continue }
+        try {
+            # Gone already: another build's cleanup removed it at the same time
+            $item = Get-Item -LiteralPath $file.Path -Force -ErrorAction SilentlyContinue
+            if ($null -eq $item) { $total -= $file.Length; continue }
+            # A file with more than one name is a hard link from a model's download folder: its space stays in use
+            $linked = ("$($item.LinkType)" -eq 'HardLink')
+            Remove-Item -LiteralPath $file.Path -Force -ErrorAction Stop
+            Remove-Item -LiteralPath "$($file.Path).cacheinfo.json" -Force -ErrorAction SilentlyContinue
+            $total -= $file.Length; $removedBytes += $file.Length
+            if ($linked) { $linkedBytes += $file.Length }
+            $removed.Add($file.Name)
+        } catch {
+            Write-DATLogEntry -Value "[Cache] Shared driver cache: $($file.Name) could not be removed: $($_.Exception.Message)" -Severity 2
+        } finally {
+            Unlock-DATSharedDriverCacheEntry -Lock $lock
+        }
+    }
+    if ($removed.Count -gt 0) {
+        Write-DATLogEntry -Value "[Cache] Shared driver cache: above the size limit of $limitText -- removed the $($removed.Count) file(s) used longest ago, $('{0:N2} GB' -f ($removedBytes / 1GB)) ($($removed -join ', ')). A model that still uses one downloads it again at its next build." -Severity 1
+        if ($linkedBytes -gt 0) {
+            Write-DATLogEntry -Value "[Cache] Shared driver cache: $('{0:N2} GB' -f ($linkedBytes / 1GB)) of that is still on the disk through hard links in the models' download folders, and is freed when those folders are cleaned" -Severity 1
+        }
+    }
+    if ($total -gt $MaxBytes) {
+        Write-DATLogEntry -Value "[Cache] Shared driver cache: $('{0:N2} GB' -f ($total / 1GB)) is left, above the size limit of $limitText -- $('{0:N2} GB' -f ($keptBytes / 1GB)) belongs to the model being built and is kept$(if ($busy -gt 0) { ", and $busy file(s) are in use by another build" })" -Severity 2
+    }
+    return $removed.ToArray()
+}
+
 function Restore-DATSharedDriverCacheFile {
     <#
     .SYNOPSIS
@@ -14451,7 +14561,8 @@ function Save-DATSharedDriverCacheFile {
     <#
     .SYNOPSIS
         Stores a model's downloaded files in the shared driver cache, for the next model that uses
-        them, then removes the cache files no model uses any more. Returns the file names stored.
+        them, then removes the cache files no model uses any more and, with a size limit set, the
+        files used longest ago until the cache is within it. Returns the file names stored.
     .DESCRIPTION
         Called once the downloads have passed the build's own checks (hash, signature, Defender),
         so only files a build went on to use are stored. A file the cache already holds is left
@@ -14467,9 +14578,15 @@ function Save-DATSharedDriverCacheFile {
     )
     $saved = [System.Collections.Generic.List[string]]::new()
     $root = Get-DATSharedDriverCacheRoot -TempDirectory $TempDirectory
-    foreach ($it in @($Items | Where-Object { $_ -and $_.FileName -and $_.CacheKey })) {
+    [long]$maxBytes = [long]((Get-DATSharedDriverCacheMaxSizeGB) * 1GB)
+    $cacheable = @($Items | Where-Object { $_ -and $_.FileName -and $_.CacheKey })
+    foreach ($it in $cacheable) {
         $source = Join-Path -Path $SourceDirectory -ChildPath $it.FileName
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { continue }
+        if ($maxBytes -gt 0 -and (Get-Item -LiteralPath $source -Force).Length -gt $maxBytes) {
+            Write-DATLogEntry -Value "[$OEM] Shared driver cache: $($it.FileName) ($('{0:N2} GB' -f ((Get-Item -LiteralPath $source -Force).Length / 1GB))) is larger than the size limit of the cache ($('{0:N2} GB' -f ($maxBytes / 1GB))) -- it is not stored" -Severity 2
+            continue
+        }
         $cachePath = Get-DATSharedDriverCachePath -Root $root -OEM $OEM -Key "$($it.CacheKey)" -FileName "$($it.FileName)"
         if (Test-Path -LiteralPath $cachePath) { continue }
         $lock = Lock-DATSharedDriverCacheEntry -Directory (Split-Path -Path $cachePath -Parent)
@@ -14488,6 +14605,11 @@ function Save-DATSharedDriverCacheFile {
     }
     try { $null = Remove-DATSharedDriverCacheUnused -Root $root -OEM $OEM } catch {
         Write-DATLogEntry -Value "[$OEM] Shared driver cache: unused files could not be removed: $($_.Exception.Message)" -Severity 2
+    }
+    if ($maxBytes -gt 0) {
+        try { $null = Remove-DATSharedDriverCacheOversize -Root $root -MaxBytes $maxBytes -KeepOEM $OEM -Keep @($cacheable | ForEach-Object { "$($_.CacheKey)/$($_.FileName)" }) } catch {
+            Write-DATLogEntry -Value "[$OEM] Shared driver cache: the size limit could not be applied: $($_.Exception.Message)" -Severity 2
+        }
     }
     return $saved.ToArray()
 }

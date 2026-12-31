@@ -21018,48 +21018,72 @@ $chk_CleanTempOnExit.Add_Unchecked({
     Write-DATActivityLog "Clean temp on exit disabled" -Level Info
 })
 
-# Shared driver cache (SharedDriverCache, off by default) and after how many days without a build a
-# model's files in it are removed (SharedDriverCacheRetentionDays, 90 by default). Kept in its own
-# block, which also loads the saved values, so that it merges without touching the existing handlers.
+# Shared driver cache (SharedDriverCache, off by default), after how many days without a build a
+# model's files in it are removed (SharedDriverCacheRetentionDays, 90 by default, 0 = never) and its
+# largest size (SharedDriverCacheMaxSizeGB, 0 = no limit, the default). Kept in its own block, which
+# also loads the saved values, so that it merges without touching the existing handlers.
 $chk_SharedDriverCache = $Window.FindName('chk_SharedDriverCache')
-$cmb_SharedDriverCacheRetention = $Window.FindName('cmb_SharedDriverCacheRetention')
-$grid_SharedDriverCacheRetention = $Window.FindName('grid_SharedDriverCacheRetention')
-$lbl_SharedDriverCacheRetentionHint = $Window.FindName('lbl_SharedDriverCacheRetentionHint')
-if ($null -ne $chk_SharedDriverCache -and $null -ne $cmb_SharedDriverCacheRetention) {
+$txt_SharedDriverCacheRetentionDays = $Window.FindName('txt_SharedDriverCacheRetentionDays')
+$txt_SharedDriverCacheMaxSizeGB = $Window.FindName('txt_SharedDriverCacheMaxSizeGB')
+$grid_SharedDriverCacheLimits = $Window.FindName('grid_SharedDriverCacheLimits')
+$lbl_SharedDriverCacheHint = $Window.FindName('lbl_SharedDriverCacheHint')
+if ($null -ne $chk_SharedDriverCache -and $null -ne $txt_SharedDriverCacheRetentionDays -and $null -ne $txt_SharedDriverCacheMaxSizeGB) {
     function Update-DATSharedDriverCacheState {
-        # The retention only matters while the cache is on
+        # The two numbers only matter while the cache is on
         $isOn = ($chk_SharedDriverCache.IsChecked -eq $true)
-        $cmb_SharedDriverCacheRetention.IsEnabled = $isOn
-        if ($null -ne $grid_SharedDriverCacheRetention) { $grid_SharedDriverCacheRetention.Opacity = $(if ($isOn) { 1.0 } else { 0.4 }) }
+        $txt_SharedDriverCacheRetentionDays.IsEnabled = $isOn
+        $txt_SharedDriverCacheMaxSizeGB.IsEnabled = $isOn
+        if ($null -ne $grid_SharedDriverCacheLimits) { $grid_SharedDriverCacheLimits.Opacity = $(if ($isOn) { 1.0 } else { 0.4 }) }
+    }
+    function Get-DATSharedDriverCacheSavedNumber {
+        # The saved value, or the default when there is none or it is not a whole number from 0
+        param ([string]$Name, [int]$Default)
+        $saved = (Get-ItemProperty -Path $global:RegPath -Name $Name -ErrorAction SilentlyContinue).$Name
+        $number = 0
+        if ($null -ne $saved -and [int]::TryParse("$saved", [ref]$number) -and $number -ge 0) { return $number }
+        return $Default
+    }
+    function Save-DATSharedDriverCacheNumber {
+        # Saves what was typed when it is a whole number from 0 to $Max; anything else puts the saved value back
+        param ($Box, [string]$Name, [int]$Default, [int]$Max, [string]$What, [scriptblock]$Describe)
+        $current = Get-DATSharedDriverCacheSavedNumber -Name $Name -Default $Default
+        $text = "$($Box.Text)".Trim()
+        $number = 0
+        if ($text -match '^\d{1,9}$' -and [int]::TryParse($text, [ref]$number) -and $number -le $Max) {
+            $Box.Text = "$number"
+            if ($null -ne $lbl_SharedDriverCacheHint) { $lbl_SharedDriverCacheHint.Text = '' }
+            if ($number -ne $current) {
+                Set-DATRegistryValue -Name $Name -Value $number -Type DWord
+                Write-DATActivityLog "Shared driver cache: $(& $Describe $number)" -Level Info
+            }
+        } else {
+            $Box.Text = "$current"
+            if ($null -ne $lbl_SharedDriverCacheHint) { $lbl_SharedDriverCacheHint.Text = "$What must be a whole number from 0 to $Max. '$text' was not saved; the value is still $current." }
+        }
     }
     $savedSharedCache = (Get-ItemProperty -Path $global:RegPath -Name 'SharedDriverCache' -ErrorAction SilentlyContinue).SharedDriverCache
     $chk_SharedDriverCache.IsChecked = ("$savedSharedCache" -eq '1')
-    $savedRetention = (Get-ItemProperty -Path $global:RegPath -Name 'SharedDriverCacheRetentionDays' -ErrorAction SilentlyContinue).SharedDriverCacheRetentionDays
-    $retentionDays = 0
-    if ($null -ne $savedRetention -and [int]::TryParse("$savedRetention", [ref]$retentionDays) -and $retentionDays -ge 0) {
-        $retentionItem = @($cmb_SharedDriverCacheRetention.Items | Where-Object { [string]$_.Tag -eq "$retentionDays" })
-        if ($retentionItem.Count -gt 0) {
-            $cmb_SharedDriverCacheRetention.SelectedItem = $retentionItem[0]
-        } else {
-            # A value set in the registry that the list does not have stays as it is until another is chosen
-            $cmb_SharedDriverCacheRetention.SelectedItem = $null
-            if ($null -ne $lbl_SharedDriverCacheRetentionHint) { $lbl_SharedDriverCacheRetentionHint.Text = "Set to $retentionDays days in the registry (SharedDriverCacheRetentionDays)" }
-        }
-    }
+    $txt_SharedDriverCacheRetentionDays.Text = "$(Get-DATSharedDriverCacheSavedNumber -Name 'SharedDriverCacheRetentionDays' -Default 90)"
+    $txt_SharedDriverCacheMaxSizeGB.Text = "$(Get-DATSharedDriverCacheSavedNumber -Name 'SharedDriverCacheMaxSizeGB' -Default 0)"
     $chk_SharedDriverCache.Add_Click({
         $val = if ($chk_SharedDriverCache.IsChecked -eq $true) { 1 } else { 0 }
         Set-DATRegistryValue -Name 'SharedDriverCache' -Value $val -Type DWord
         Write-DATActivityLog "Shared driver cache $(if ($val -eq 1) { 'enabled' } else { 'disabled' })" -Level Info
         Update-DATSharedDriverCacheState
     })
-    $cmb_SharedDriverCacheRetention.Add_SelectionChanged({
-        $selected = $cmb_SharedDriverCacheRetention.SelectedItem
-        if ($selected) {
-            $val = [int]$selected.Tag
-            Set-DATRegistryValue -Name 'SharedDriverCacheRetentionDays' -Value $val -Type DWord
-            if ($null -ne $lbl_SharedDriverCacheRetentionHint) { $lbl_SharedDriverCacheRetentionHint.Text = 'Cached files of a model that has not been built for this long are removed' }
-            Write-DATActivityLog "Shared driver cache: files of a model not built for $(if ($val -eq 0) { 'any length of time are kept' } else { "$val days are removed" })" -Level Info
-        }
+    foreach ($box in @($txt_SharedDriverCacheRetentionDays, $txt_SharedDriverCacheMaxSizeGB)) {
+        $box.Add_PreviewTextInput({
+            param($sender, $e)
+            $e.Handled = $e.Text -notmatch '^\d+$'
+        })
+    }
+    $txt_SharedDriverCacheRetentionDays.Add_LostFocus({
+        Save-DATSharedDriverCacheNumber -Box $txt_SharedDriverCacheRetentionDays -Name 'SharedDriverCacheRetentionDays' -Default 90 -Max 9999 -What 'The number of days' `
+            -Describe { param($n) if ($n -eq 0) { 'files of a model that is no longer built are kept for ever' } else { "files of a model not built for $n days are removed" } }
+    })
+    $txt_SharedDriverCacheMaxSizeGB.Add_LostFocus({
+        Save-DATSharedDriverCacheNumber -Box $txt_SharedDriverCacheMaxSizeGB -Name 'SharedDriverCacheMaxSizeGB' -Default 0 -Max 99999 -What 'The largest size in GB' `
+            -Describe { param($n) if ($n -eq 0) { 'no size limit' } else { "the size limit is $n GB" } }
     })
     Update-DATSharedDriverCacheState
 }

@@ -7975,7 +7975,7 @@
                                                 </StackPanel>
                                             </Grid>
 
-                                            <!-- Shared driver cache toggle (SharedDriverCache) and how long the files of a model that is no longer built are kept (SharedDriverCacheRetentionDays) -->
+                                            <!-- Shared driver cache toggle (SharedDriverCache), how many days the files of a model that is no longer built are kept (SharedDriverCacheRetentionDays) and the largest size of the cache (SharedDriverCacheMaxSizeGB) -->
                                             <Grid Margin="0,14,0,0">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="Auto"/>
@@ -7991,24 +7991,40 @@
                                                                FontSize="11" Foreground="{DynamicResource InputPlaceholder}" TextWrapping="Wrap" Margin="0,2,0,0"/>
                                                 </StackPanel>
                                             </Grid>
-                                            <Grid x:Name="grid_SharedDriverCacheRetention" Margin="0,10,0,0" Opacity="0.4">
+                                            <Grid x:Name="grid_SharedDriverCacheLimits" Margin="0,10,0,0" Opacity="0.4">
                                                 <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="200"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
                                                     <ColumnDefinition Width="*"/>
                                                 </Grid.ColumnDefinitions>
-                                                <ComboBox x:Name="cmb_SharedDriverCacheRetention" Grid.Column="0" Height="34" IsEnabled="False"
-                                                          AutomationProperties.Name="Shared driver cache: remove the files of a model not built for">
-                                                    <ComboBoxItem Content="30 days" Tag="30"/>
-                                                    <ComboBoxItem Content="60 days" Tag="60"/>
-                                                    <ComboBoxItem Content="90 days (Default)" Tag="90" IsSelected="True"/>
-                                                    <ComboBoxItem Content="180 days" Tag="180"/>
-                                                    <ComboBoxItem Content="365 days" Tag="365"/>
-                                                    <ComboBoxItem Content="Never" Tag="0"/>
-                                                </ComboBox>
-                                                <TextBlock x:Name="lbl_SharedDriverCacheRetentionHint" Grid.Column="1" FontSize="11"
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="Auto"/>
+                                                    <RowDefinition Height="Auto"/>
+                                                    <RowDefinition Height="Auto"/>
+                                                </Grid.RowDefinitions>
+                                                <TextBlock Grid.Row="0" Grid.Column="0" Text="Days to keep a model's files" FontSize="12"
+                                                           Foreground="{DynamicResource WindowForeground}" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                                                <TextBox x:Name="txt_SharedDriverCacheRetentionDays" Grid.Row="0" Grid.Column="1" Width="80" Height="34" IsEnabled="False"
+                                                         Style="{StaticResource RoundedTextBox}" Text="90" MaxLength="4"
+                                                         AutomationProperties.Name="Shared driver cache: days to keep the files of a model that is no longer built"
+                                                         ToolTip="Whole days, 0 to 9999. 90 by default; 0 keeps the files for ever"/>
+                                                <TextBlock Grid.Row="0" Grid.Column="2" FontSize="11"
                                                            Foreground="{DynamicResource InputPlaceholder}"
                                                            VerticalAlignment="Center" Margin="12,0,0,0" TextWrapping="Wrap"
-                                                           Text="Cached files of a model that has not been built for this long are removed"/>
+                                                           Text="Cached files of a model that has not been built for this many days are removed. 90 by default, 0 = never."/>
+                                                <TextBlock Grid.Row="1" Grid.Column="0" Text="Largest size of the cache (GB)" FontSize="12"
+                                                           Foreground="{DynamicResource WindowForeground}" VerticalAlignment="Center" Margin="0,8,12,0"/>
+                                                <TextBox x:Name="txt_SharedDriverCacheMaxSizeGB" Grid.Row="1" Grid.Column="1" Width="80" Height="34" IsEnabled="False" Margin="0,8,0,0"
+                                                         Style="{StaticResource RoundedTextBox}" Text="0" MaxLength="5"
+                                                         AutomationProperties.Name="Shared driver cache: largest size in GB"
+                                                         ToolTip="Whole GB, 0 to 99999. 0, the default, is no limit"/>
+                                                <TextBlock Grid.Row="1" Grid.Column="2" FontSize="11"
+                                                           Foreground="{DynamicResource InputPlaceholder}"
+                                                           VerticalAlignment="Center" Margin="12,8,0,0" TextWrapping="Wrap"
+                                                           Text="Above this size, the files used longest ago are removed after a build, and downloaded again if a model still needs them. 0 = no limit (default)."/>
+                                                <TextBlock x:Name="lbl_SharedDriverCacheHint" Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="3" FontSize="11"
+                                                           Foreground="{DynamicResource InputPlaceholder}"
+                                                           Margin="0,6,0,0" TextWrapping="Wrap" Text=""/>
                                             </Grid>
 
                                         </StackPanel>
