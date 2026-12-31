@@ -3721,7 +3721,7 @@ function Split-DATDriverPackRevision {
     <#
     .SYNOPSIS
         Splits a package version into the OEM's version (Base) and the custom driver revision
-        after it (Revision, 0 without one): A07.1 is A07 and 1, 4.00 A 1.2 is 4.00 A 1 and 2.
+        after it (Revision, 0 without one): A07.01 is A07 and 1, 4.00 A 1.02 is 4.00 A 1 and 2.
     .DESCRIPTION
         A version that is only numbers and dots (26.091.15004.0) is returned whole: its last
         segment cannot be told from a revision, and it compares segment by segment anyway. With
@@ -3754,23 +3754,28 @@ function Resolve-DATDriverPackRevision {
     <#
     .SYNOPSIS
         Decides the version of a driver pack build: the OEM's version, or that version with a
-        revision (A07.1) when the model's custom drivers make the package differ from the OEM's.
+        revision (A07.01) when the model's custom drivers make the package differ from the OEM's.
     .DESCRIPTION
         A driver pack keeps the OEM's version until the OEM releases a new pack, so a change in
         Settings\DriverOverrides.json or in a custom driver folder would never give a new
         package. The revision counts those changes for one OEM version:
           no custom drivers, none before        A07      (as without this function)
-          first build with custom drivers       A07.1
-          same custom drivers again             A07.1    (the caller's version check skips it)
-          a folder or entry changed             A07.2
-          the last entry removed                A07.3    (the OEM's content, but never A07 again:
+          first build with custom drivers       A07.01
+          same custom drivers again             A07.01   (the caller's version check skips it)
+          a folder or entry changed             A07.02
+          the last entry removed                A07.03   (the OEM's content, but never A07 again:
                                                          a later build always has the higher version)
-          the OEM releases A08                  A08.1 with custom drivers, A08 without
+          the OEM releases A08                  A08.01 with custom drivers, A08 without
+        The revision has two digits because versions are sorted as text in places (the Intune
+        check for an existing app): A07.09 is before A07.10. Revision 100 and up are written as
+        they are (A07.100) and no longer sort as text; Get-DATDriverPackVersion warns.
         A package named after the OEM's version alone therefore never holds custom drivers.
         Entry is the saved record of the last build (baseVersion, revision, customDriverHash).
         ExistingVersions are the versions already published under the package's name: a
         revision above the saved one (the file was lost or restored) was built from content
-        this function does not know, so the build gets the next number after it. Reads only.
+        this function does not know, so the build gets the next number after it. A published
+        version is read by its number, so A07.1 and A07.01 are both revision 1, and a build that
+        is unchanged keeps the spelling of the package that is there. Reads only.
     #>
     [CmdletBinding()]
     param (
@@ -3806,7 +3811,14 @@ function Resolve-DATDriverPackRevision {
         $result.Revision = 1
         $result.Reason = 'First'
     }
-    if ($result.Revision -gt 0) { $result.Version = "$base.$($result.Revision)" }
+    if ($result.Revision -gt 0) {
+        # Two digits, so that versions sorted as text are in order up to revision 99 (A07.09, A07.10)
+        $result.Version = "$base.$($result.Revision.ToString('00'))"
+        # A package already published with this revision keeps its spelling (A07.1 from before the two digits)
+        foreach ($existing in @($ExistingVersions)) {
+            if ((Split-DATDriverPackRevision -Version $existing -BaseVersion $base).Revision -eq $result.Revision) { $result.Version = "$existing".Trim(); break }
+        }
+    }
     return $result
 }
 
@@ -3840,6 +3852,9 @@ function Get-DATDriverPackVersion {
         $state = Get-DATDriverPackRevisionState
         $currentHash = Get-DATModelCustomDriverHash -OEM $OEM -Model $Model
         $resolved = Resolve-DATDriverPackRevision -Entry $state[$key] -BaseVersion $BaseVersion -CurrentHash $currentHash -ExistingVersions $ExistingVersions
+    }
+    if ([int]$resolved.Revision -ge 100) {
+        Write-DATLogEntry -Value "[Warning] - $OEM ${Model}: custom driver revision $($resolved.Revision) of driver pack v$($resolved.BaseVersion) has three digits, so version $($resolved.Version) no longer sorts after the earlier ones as text" -Severity 2
     }
     $resolved | Add-Member -NotePropertyName Key -NotePropertyValue $key
     $resolved | Add-Member -NotePropertyName Label -NotePropertyValue "$OEM $Model"
@@ -9892,7 +9907,7 @@ function Start-DATModelProcessing {
                 # Driver pack builds with persistent custom drivers (Settings\DriverOverrides.json):
                 # the pack keeps the OEM's version when only the custom drivers change, so the
                 # checks below would see the package as current. The version gets a revision
-                # (A07.1) instead -- see Resolve-DATDriverPackRevision. The download is still
+                # (A07.01) instead -- see Resolve-DATDriverPackRevision. The download is still
                 # asked for the OEM's version. Without custom drivers nothing changes here.
                 $driverPackBaseVersion = $catalogDriverVersion
                 $publishedDriverVersions = @()
@@ -18334,7 +18349,7 @@ New-HPDriverPack -Platform "$PlatformID" -Os "$HPOS" -OSVer "$WindowsBuild" -For
             Platform     = $packagingPlatform
         }
         # A driver pack with persistent custom drivers gets a revision after the OEM's version
-        # (A07.1, see Resolve-DATDriverPackRevision). Latest Drivers builds returned above.
+        # (A07.01, see Resolve-DATDriverPackRevision). Latest Drivers builds returned above.
         $driverPackRevision = $null
         if (-not [string]::IsNullOrEmpty($catalogVersion) -and $RunningMode -ne 'Download Only') {
             $driverPackRevision = Get-DATDriverPackVersion -OEM $OEM -Model $Model -OSVersion $WindowsVersion -Build $WindowsBuild `
@@ -20817,7 +20832,7 @@ function Test-DATCatalogVersionOlder {
         return $null
     }
 
-    # A custom driver revision (A07.1, see Resolve-DATDriverPackRevision) is not part of the
+    # A custom driver revision (A07.01, see Resolve-DATDriverPackRevision) is not part of the
     # OEM's scheme: the OEM versions are compared first, and the revisions only when they are equal.
     $catalogParts = Split-DATDriverPackRevision -Version $CatalogVersion
     $existingParts = Split-DATDriverPackRevision -Version $ExistingVersion
